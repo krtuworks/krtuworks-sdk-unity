@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
 using Krtuworks.Internal;
@@ -683,6 +684,78 @@ namespace Krtuworks.Tests
             await Throws(() => saving, "context_changed");
             Assert.That(server.Calls.Count(c => c.Path.Contains("/uploads/")), Is.Zero, "no status call under another player");
             await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ASignOutStartedForOneSignInLeavesASignInMadeWhileTheQueueWasBeingSent_ControlsASignInAfterItIsKeptAndARefreshMeanwhileIsSignedOut()
+        {
+            const string A = "pw_guest_aaaaaaaaaaaa";
+            const string B = "pw_other_bbbbbbbbbbbb";
+            foreach (var order in new[] { "other", "same", "after", "refresh" })
+            {
+                var server = new FakeServer();
+                server.GuestRoutes();
+                server.ConfigRoute(new JObject());
+                var sent = new List<JObject>();
+                server.AcceptEvents(sent);
+                var revoked = new List<string>();
+                server.On("POST", "/oidc/token/revocation", call =>
+                {
+                    revoked.Add(call.Field("token")!);
+                    return new Reply { Status = 200 };
+                });
+                var krtu = await KrtuworksClient.InitializeAsync(server.Options());
+                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                await krtu.ReadyAsync();
+                Assert.That(krtu.Track("button", new { name = "a" }), Is.True);
+                var release = new TaskCompletionSource<bool>();
+                server.OnAsync("POST", "/v1/events", async _ =>
+                {
+                    if (order != "after") await release.Task;
+                    return new Reply { Status = 503 };
+                });
+                string? newRefresh = null;
+                async Task SignIn(string sub)
+                {
+                    var nonce = "";
+                    server.On("POST", "/oidc/token", _ =>
+                    {
+                        var answer = FakeServer.TokenAnswer(sub, new JObject { ["nonce"] = nonce });
+                        newRefresh = (string)answer["refresh_token"]!;
+                        return FakeServer.Ok(answer);
+                    });
+                    await krtu.SignInWithAppAsync((url, scheme, cancel) =>
+                    {
+                        var q = new Uri(url).Query.TrimStart('?').Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+                        nonce = q["nonce"];
+                        return Task.FromResult($"{scheme}:/callback?code=c&state={q["state"]}&iss={Uri.EscapeDataString("https://id.krtuworks.com/oidc")}");
+                    }, default, false);
+                }
+                var leaving = krtu.SignOutAsync();
+                if (order == "after")
+                {
+                    await leaving;
+                    await SignIn(B);
+                }
+                else
+                {
+                    while (server.Count("POST", "/v1/events") == 0) await Task.Delay(5);
+                    if (order == "other") await SignIn(B);
+                    if (order == "same") await SignIn(A);
+                    if (order == "refresh")
+                    {
+                        var identity = typeof(KrtuworksClient).GetField("identity", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(krtu)!;
+                        await (Task<string>)identity.GetType().GetMethod("AccessTokenAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(identity, new object[] { true })!;
+                    }
+                    release.SetResult(true);
+                    await leaving;
+                }
+                var expected = order == "other" || order == "after" ? B : order == "same" ? A : null;
+                Assert.That(krtu.Player?.Subject, Is.EqualTo(expected), $"{order}: who is signed in");
+                Assert.That(revoked.Count, Is.EqualTo(1), $"{order}: one revocation");
+                if (order == "other" || order == "same") Assert.That(revoked[0], Is.Not.EqualTo(newRefresh), $"{order}: the new sign-in's token is not revoked");
+                await krtu.ShutdownAsync();
+            }
         }
 
         [Test]

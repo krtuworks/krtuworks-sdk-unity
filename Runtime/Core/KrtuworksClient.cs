@@ -332,11 +332,13 @@ namespace Krtuworks
         /// <summary>Waits until the player approved the code on another device.</summary>
         public Task<Player> FinishDeviceLinkAsync(DeviceLink link, CancellationToken cancel = default) => identity.FinishDeviceLinkAsync(link, cancel);
 
+        /// <summary>Sends what is queued, ends the session and forgets the player. Whom it signs out is fixed when it starts: a player who signs in while the queue is being sent stays signed in, with their session.</summary>
         public async Task SignOutAsync()
         {
+            var ticket = await identity.BeginSignOutAsync();
             await Quietly(FlushAsync());
-            await sessions.EndAsync();
-            await identity.SignOutAsync();
+            if (sessionOwner == ticket.Subject) await sessions.EndAsync();
+            await identity.FinishSignOutAsync(ticket);
         }
 
         void OnIdentityChanged(IdentityChange change)

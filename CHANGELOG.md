@@ -4,6 +4,11 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.0.19 - 2026-11-28
+
+### Fixed
+- `SignOutAsync` now signs out the sign-in it was called for. Before, a sign-in made while it was still sending the queue was signed out with it (another player, or the same player signing in again). That sign-in now stays, with its session; the earlier sign-in's refresh token is still revoked. A token refresh meanwhile is the same sign-in and is signed out as before.
+
 ## 1.0.18 - 2026-11-28
 
 ### Fixed

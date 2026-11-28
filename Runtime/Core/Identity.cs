@@ -53,6 +53,15 @@ namespace Krtuworks
 
 namespace Krtuworks.Internal
 {
+    /// <summary>Whom a sign-out is for, taken when it starts: the player then, and that player's refresh token.</summary>
+    internal sealed class SignOutTicket
+    {
+        internal string? Subject;
+        internal string? SignIn;
+        internal string? RefreshToken;
+        internal string? Via;
+    }
+
     internal sealed class StoredTokens
     {
         [JsonProperty("kind")] public string Kind = "guest";
@@ -65,6 +74,8 @@ namespace Krtuworks.Internal
         [JsonProperty("refreshToken")] public string? RefreshToken;
         /// <summary>`oidc` (the token endpoint) or `device` (a console: refreshed through the device broker).</summary>
         [JsonProperty("via")] public string Via = "oidc";
+        /// <summary>Marks one sign-in: a refresh keeps it, a new sign-in (also of the same player) gets a new one. Absent in tokens stored before it existed.</summary>
+        [JsonProperty("signIn")] public string? SignIn;
     }
 
     internal sealed class GuestRequest
@@ -217,7 +228,8 @@ namespace Krtuworks.Internal
             return Wire.Send(http, clock, Wire.Form($"{opts.IdOrigin}{path ?? "/oidc/token"}", fields));
         }
 
-        StoredTokens TokensFrom(JObject? json, string kind, StoredTokens? previous, string via = "oidc")
+        /// <summary><paramref name="renewal"/>: the same sign-in going on (a refresh), which keeps its marker; anything else is a new sign-in.</summary>
+        StoredTokens TokensFrom(JObject? json, string kind, StoredTokens? previous, string via = "oidc", bool renewal = false)
         {
             var access = json?["access_token"]?.ToString();
             if (string.IsNullOrEmpty(access)) throw new KrtuworksException("invalid_response", "The token answer carries no access token.");
@@ -237,6 +249,8 @@ namespace Krtuworks.Internal
                 AccessExpiresAt = exp,
                 RefreshToken = json?["refresh_token"]?.Type == JTokenType.String ? (string)json["refresh_token"]! : same ? previous!.RefreshToken : null,
                 Via = via,
+                // A refresh keeps the sign-in as it is, also one stored before sign-ins were marked (none).
+                SignIn = renewal && same ? previous!.SignIn : Guid.NewGuid().ToString(),
             };
         }
 
@@ -286,7 +300,7 @@ namespace Krtuworks.Internal
                 }
                 if (answer.Status == 200)
                 {
-                    var next = TokensFrom(answer.Json, stored.Kind, stored, stored.Via);
+                    var next = TokensFrom(answer.Json, stored.Kind, stored, stored.Via, true);
                     await Adopt(next);
                     return next;
                 }
@@ -464,6 +478,8 @@ namespace Krtuworks.Internal
             try
             {
                 var (signedIn, _) = await GuestGrant(null, null, new TicketUse());
+                // The guest signing in again with its key in place of a refresh: the same sign-in goes on.
+                if (signedIn.Subject == stored.Subject) signedIn.SignIn = stored.SignIn;
                 await Adopt(signedIn);
                 return signedIn;
             }
@@ -793,27 +809,54 @@ namespace Krtuworks.Internal
         }
 
         /// <summary>Forgets the player on this device (a guest's key stays: signing in as the guest again reaches it).</summary>
-        internal async Task SignOutAsync()
+        internal async Task SignOutAsync() => await FinishSignOutAsync(await BeginSignOutAsync());
+
+        /// <summary>
+        /// The first half of a sign-out, before the caller's own work (sending the queue, ending the session):
+        /// sign-ins and guests started before it are stopped now, and it names the player it is for.
+        /// </summary>
+        internal async Task<SignOutTicket> BeginSignOutAsync()
         {
-            StoredTokens? stored;
             using (await Locks.Take(LockName))
             {
                 var meta = await MetaAsync();
                 meta.Epoch++;
                 meta.GuestRequest = null;
                 await SaveMeta(meta);
-                stored = await Json.Get<StoredTokens>(secrets, Key("tokens"));
-                await Adopt(null);
+                var stored = await Json.Get<StoredTokens>(secrets, Key("tokens"));
+                return new SignOutTicket { Subject = stored?.Subject, SignIn = stored?.SignIn, RefreshToken = stored?.RefreshToken, Via = stored?.Via };
             }
-            if (stored?.RefreshToken != null && stored.Via == "oidc")
+        }
+
+        /// <summary>
+        /// The second half: forgets the player the sign-out was started for. A player who signed in while the
+        /// caller was busy stays signed in; the old player's token is revoked either way.
+        /// </summary>
+        internal async Task FinishSignOutAsync(SignOutTicket ticket)
+        {
+            bool cleared;
+            string? refreshToken;
+            using (await Locks.Take(LockName))
+            {
+                var stored = await Json.Get<StoredTokens>(secrets, Key("tokens"));
+                cleared = stored?.Subject == ticket.Subject && stored?.SignIn == ticket.SignIn;
+                if (cleared)
+                {
+                    await Adopt(null);
+                    // The same player may have refreshed meanwhile: the token to revoke is the one held now.
+                    refreshToken = stored?.Via == "oidc" ? stored.RefreshToken : null;
+                }
+                else refreshToken = ticket.Via == "oidc" ? ticket.RefreshToken : null;
+            }
+            if (refreshToken != null)
             {
                 try
                 {
-                    await Token(new Dictionary<string, string?> { ["token"] = stored.RefreshToken, ["token_type_hint"] = "refresh_token" }, "/oidc/token/revocation");
+                    await Token(new Dictionary<string, string?> { ["token"] = refreshToken, ["token_type_hint"] = "refresh_token" }, "/oidc/token/revocation");
                 }
                 catch (KrtuworksException) { /* offline: the token expires on its own */ }
             }
-            Emit(new IdentityChange { Type = "signed_out", Reason = "signed_out" });
+            if (cleared) Emit(new IdentityChange { Type = "signed_out", Reason = "signed_out" });
         }
     }
 
