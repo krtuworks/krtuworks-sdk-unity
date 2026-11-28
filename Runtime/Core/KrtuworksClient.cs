@@ -140,6 +140,8 @@ namespace Krtuworks
         readonly Stopwatch uptime = Stopwatch.StartNew();
         readonly CancellationTokenSource stopping = new CancellationTokenSource();
         bool optedOut;
+        /// <summary>Bumped by each read, set and player change: a read that is overtaken leaves the choice alone.</summary>
+        int optOutTurn;
         Dictionary<string, JToken?> experiments = new Dictionary<string, JToken?>();
         string? sessionOwner;
         long countedActive;
@@ -389,6 +391,7 @@ namespace Krtuworks
             licences.Forget();
             positions.Reset();
             experiments = new Dictionary<string, JToken?>();
+            Interlocked.Increment(ref optOutTurn);
             optedOut = false;
             platformSynced = false;
         }
@@ -671,9 +674,12 @@ namespace Krtuworks
 
         public async Task SetTelemetryOptOutAsync(bool optOut)
         {
+            var key = OptOutKey;
             await api.PlayerAsync("/v1/me/telemetry-opt-out", new PlayerCall { Method = "PUT", Json = new JObject { ["optedOut"] = optOut } });
-            optedOut = optOut;
-            await store.SetAsync(OptOutKey, optOut ? "true" : "false");
+            Interlocked.Increment(ref optOutTurn);
+            // The choice is the player's who made it: one who signed in meanwhile keeps their own.
+            if (OptOutKey == key) optedOut = optOut;
+            await store.SetAsync(key, optOut ? "true" : "false");
         }
 
         string OptOutKey => $"krtu:{options.ClientId}:optout:{identity.Player?.Subject ?? EventQueue.Anon}";
@@ -681,12 +687,16 @@ namespace Krtuworks
         async Task ReadOptOut()
         {
             var key = OptOutKey;
+            var turn = Interlocked.Increment(ref optOutTurn);
+            // Another player came in, the choice was set, or a newer read started while this one waited: it is not theirs.
+            bool Current() => OptOutKey == key && Volatile.Read(ref optOutTurn) == turn;
+            var kept = await store.GetAsync(key);
+            if (!Current()) return;
             // A player with nothing kept on this device is on until the server says otherwise.
-            optedOut = await store.GetAsync(key) == "true";
+            optedOut = kept == "true";
             if (identity.Player == null) return;
             var answer = await api.PlayerAsync("/v1/me/telemetry-opt-out", new PlayerCall());
-            // Another player came in while the answer was on its way: it is not theirs.
-            if (OptOutKey != key) return;
+            if (!Current()) return;
             optedOut = answer.Json?["optedOut"]?.Type == JTokenType.Boolean && (bool)answer.Json["optedOut"]!;
             await store.SetAsync(key, optedOut ? "true" : "false");
         }

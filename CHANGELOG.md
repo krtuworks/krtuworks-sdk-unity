@@ -4,6 +4,12 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.0.21 - 2026-11-28
+
+### Fixed
+- A statistics choice read from the device that came back after the player changed (or after the choice was set) is no longer applied: it could turn statistics back on for a player who had turned them off. This covers `GetTelemetryOptOutAsync` and the read made when a player arrives.
+- `SetTelemetryOptOutAsync` keeps the choice with the player who made it: a player who signed in while it was being saved keeps their own.
+
 ## 1.0.20 - 2026-11-28
 
 ### Fixed

@@ -856,6 +856,81 @@ namespace Krtuworks.Tests
             }
         }
 
+        /// <summary>Holds the next read of a key ending in <c>HoldSuffix</c>; it answers with what was kept when it was asked.</summary>
+        sealed class HeldReadStore : IKrtuStore
+        {
+            readonly MemoryStore inner = new MemoryStore();
+            internal string? HoldSuffix;
+            internal readonly TaskCompletionSource<bool> Reached = new TaskCompletionSource<bool>();
+            internal readonly TaskCompletionSource<bool> Release = new TaskCompletionSource<bool>();
+
+            public async Task<string?> GetAsync(string key)
+            {
+                var value = await inner.GetAsync(key);
+                var suffix = HoldSuffix;
+                if (suffix != null && key.EndsWith(suffix))
+                {
+                    HoldSuffix = null;
+                    Reached.TrySetResult(true);
+                    await Release.Task;
+                }
+                return value;
+            }
+            public Task SetAsync(string key, string value) => inner.SetAsync(key, value);
+            public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+            public Task<IReadOnlyList<string>> KeysAsync(string prefix) => inner.KeysAsync(prefix);
+        }
+
+        [Test]
+        public async Task AStatisticsChoiceReadFromTheDeviceThatComesBackLateIsNotAppliedOverANewerPlayerOrANewerChoice_ControlWithNothingInBetweenItIsApplied()
+        {
+            const string A = "pw_guest_aaaaaaaaaaaa";
+            const string B = "pw_other_bbbbbbbbbbbb";
+            foreach (var order in new[] { "other", "set", "alone" })
+            {
+                var server = new FakeServer();
+                server.GuestRoutes();
+                server.ConfigRoute(new JObject());
+                server.AcceptEvents(new List<JObject>());
+                server.On("GET", "/v1/me/telemetry-opt-out", call => FakeServer.Ok(new JObject { ["optedOut"] = SubjectOf(call.Header("authorization")) == B, ["updatedAt"] = null }));
+                server.On("PUT", "/v1/me/telemetry-opt-out", _ => FakeServer.Ok(new JObject { ["optedOut"] = true, ["updatedAt"] = Clock.IsoNow() }));
+                server.On("POST", "/oidc/token/revocation", _ => new Reply { Status = 200 });
+                var store = new HeldReadStore();
+                var krtu = await KrtuworksClient.InitializeAsync(server.Options(extra: o => o.Store = store));
+                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                await krtu.ReadyAsync();
+                Assert.That(krtu.Track("button", new { name = "a" }), Is.True, $"{order}: A has statistics on");
+                store.HoldSuffix = ":optout:" + A;
+                var late = krtu.GetTelemetryOptOutAsync();
+                await store.Reached.Task;
+                if (order == "other")
+                {
+                    await krtu.SignOutAsync();
+                    var nonce = "";
+                    server.On("POST", "/oidc/token", _ => FakeServer.Ok(FakeServer.TokenAnswer(B, new JObject { ["nonce"] = nonce })));
+                    await krtu.SignInWithAppAsync((url, scheme, cancel) =>
+                    {
+                        var q = new Uri(url).Query.TrimStart('?').Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+                        nonce = q["nonce"];
+                        return Task.FromResult($"{scheme}:/callback?code=c&state={q["state"]}&iss={Uri.EscapeDataString("https://id.krtuworks.com/oidc")}");
+                    }, default, false);
+                    await krtu.ReadyAsync();
+                    Assert.That(krtu.Track("button", new { name = "b" }), Is.False, "other: B's choice is loaded");
+                }
+                if (order == "set") await krtu.SetTelemetryOptOutAsync(true);
+                store.Release.SetResult(true);
+                await late;
+                if (order == "other")
+                {
+                    Assert.That(krtu.Player?.Subject, Is.EqualTo(B), "other: B plays");
+                    Assert.That(krtu.Track("button", new { name = "x" }), Is.False, "other: B's choice holds");
+                }
+                if (order == "set") Assert.That(krtu.Track("button", new { name = "x" }), Is.False, "set: the newer choice holds");
+                if (order == "alone") Assert.That(krtu.Track("button", new { name = "x" }), Is.True, "alone: the read is applied");
+                await krtu.ShutdownAsync();
+            }
+        }
+
         [Test]
         public async Task AReadThatANewerLocalSaveOvertookSaysSo()
         {
