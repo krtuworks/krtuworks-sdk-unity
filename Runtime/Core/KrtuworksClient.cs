@@ -337,8 +337,13 @@ namespace Krtuworks
         {
             var ticket = await identity.BeginSignOutAsync();
             await Quietly(FlushAsync());
-            if (sessionOwner == ticket.Subject) await sessions.EndAsync();
-            await identity.FinishSignOutAsync(ticket);
+            // A new sign-in of the same player keeps the session going: only the sign-in the sign-out is for ends it.
+            var ended = sessionOwner == ticket.Subject && identity.Holds(ticket);
+            if (ended) await sessions.EndAsync();
+            var signedOut = await identity.FinishSignOutAsync(ticket);
+            // The player signed in again in another instance while this one ended the session: it plays on, with a session.
+            if (ended && !signedOut && !stopping.IsCancellationRequested && identity.Player?.Subject == ticket.Subject && sessions.Session == null && sessions.Wanted())
+                await Quietly(sessions.OpenAsync());
         }
 
         void OnIdentityChanged(IdentityChange change)

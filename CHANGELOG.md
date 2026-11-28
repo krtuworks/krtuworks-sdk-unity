@@ -4,6 +4,12 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.0.20 - 2026-11-28
+
+### Fixed
+- A `SignOutAsync` that finished after a new sign-in no longer tells `IdentityChanged` `signed_out` for it. The notice came after the old token's revocation, so it could reach the game while the new player was signed in, and the SDK then ended that player's session and forgot their choices (a player who had turned statistics off was counted again). It is now told as the old player is forgotten, before the new sign-in.
+- A `SignOutAsync` that met a new sign-in of the same player no longer ends that sign-in's session. 1.0.19 kept the new sign-in's tokens but still ended the session, which stayed closed until the next config refresh.
+
 ## 1.0.19 - 2026-11-28
 
 ### Fixed

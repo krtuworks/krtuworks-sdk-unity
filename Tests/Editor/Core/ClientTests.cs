@@ -758,6 +758,104 @@ namespace Krtuworks.Tests
             }
         }
 
+        static string? SubjectOf(string? authorization)
+        {
+            var parts = (authorization ?? "").Split('.');
+            if (parts.Length < 2) return null;
+            var b64 = parts[1].Replace('-', '+').Replace('_', '/');
+            b64 = b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=');
+            return (string?)JObject.Parse(System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(b64)))["sub"];
+        }
+
+        [Test]
+        public async Task ASignOutsLateStepsLeaveASignInMadeMeanwhileAlone_TheNoticeIsNotToldAfterItAndASameAccountSignInKeepsItsSession_ControlASignOutAloneEndsTheSession()
+        {
+            const string A = "pw_guest_aaaaaaaaaaaa";
+            const string B = "pw_other_bbbbbbbbbbbb";
+            foreach (var order in new[] { "other", "same", "alone" })
+            {
+                var server = new FakeServer();
+                server.GuestRoutes();
+                server.ConfigRoute(new JObject());
+                var sent = new List<JObject>();
+                server.AcceptEvents(sent);
+                // B, who signs in meanwhile, turned statistics off; A has them on, so A's sign-out has a queue to send.
+                server.On("GET", "/v1/me/telemetry-opt-out", call => FakeServer.Ok(new JObject { ["optedOut"] = SubjectOf(call.Header("authorization")) == B, ["updatedAt"] = null }));
+                server.On("POST", "/v1/sessions", _ => new Reply
+                {
+                    Status = 201,
+                    Json = new JObject { ["session"] = new JObject { ["id"] = "ses_aaaaaaaaaaaaaaaaaaaa", ["startedAt"] = Clock.IsoNow() }, ["heartbeatSeconds"] = 60, ["serverTime"] = Clock.IsoNow() },
+                });
+                server.On("POST", "/v1/sessions/ses_aaaaaaaaaaaaaaaaaaaa/end", _ => FakeServer.Ok(new JObject()));
+                var revocationHeld = new TaskCompletionSource<bool>();
+                server.OnAsync("POST", "/oidc/token/revocation", async _ =>
+                {
+                    if (order == "other") await revocationHeld.Task;
+                    return new Reply { Status = 200 };
+                });
+                var krtu = await KrtuworksClient.InitializeAsync(server.Options(extra: o => o.Sessions = true));
+                var told = new List<string>();
+                krtu.IdentityChanged += change => { lock (told) told.Add(change.Type); };
+                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                await krtu.ReadyAsync();
+                Assert.That(krtu.Track("button", new { name = "a" }), Is.True);
+                var eventsHeld = new TaskCompletionSource<bool>();
+                server.OnAsync("POST", "/v1/events", async _ =>
+                {
+                    if (order == "same") await eventsHeld.Task;
+                    return new Reply { Status = 503 };
+                });
+                async Task SignIn(string sub)
+                {
+                    var nonce = "";
+                    server.On("POST", "/oidc/token", _ => FakeServer.Ok(FakeServer.TokenAnswer(sub, new JObject { ["nonce"] = nonce })));
+                    await krtu.SignInWithAppAsync((url, scheme, cancel) =>
+                    {
+                        var q = new Uri(url).Query.TrimStart('?').Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+                        nonce = q["nonce"];
+                        return Task.FromResult($"{scheme}:/callback?code=c&state={q["state"]}&iss={Uri.EscapeDataString("https://id.krtuworks.com/oidc")}");
+                    }, default, false);
+                }
+                var sessions = typeof(KrtuworksClient).GetField("sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(krtu)!;
+                object? Session() => sessions.GetType().GetProperty("Session", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(sessions);
+                var leaving = krtu.SignOutAsync();
+                if (order == "other")
+                {
+                    while (server.Count("POST", "/oidc/token/revocation") == 0) await Task.Delay(5);
+                    await SignIn(B);
+                    await krtu.ReadyAsync();
+                    Assert.That(Session(), Is.Not.Null, "other: B's session is open before A's sign-out finishes");
+                    lock (told) told.Clear();
+                    revocationHeld.SetResult(true);
+                }
+                if (order == "same")
+                {
+                    while (server.Count("POST", "/v1/events") == 0) await Task.Delay(5);
+                    await SignIn(A);
+                    lock (told) told.Clear();
+                    eventsHeld.SetResult(true);
+                }
+                await leaving;
+                await krtu.ReadyAsync();
+                if (order == "alone")
+                {
+                    Assert.That(krtu.Player, Is.Null, "alone: signed out");
+                    Assert.That(told.Last(), Is.EqualTo("signed_out"), "alone: signed_out told");
+                    Assert.That(Session(), Is.Null, "alone: the session ended");
+                    Assert.That(server.Count("POST", "/v1/sessions/ses_aaaaaaaaaaaaaaaaaaaa/end"), Is.EqualTo(1), "alone: ended at the server");
+                }
+                else
+                {
+                    Assert.That(krtu.Player?.Subject, Is.EqualTo(order == "other" ? B : A), $"{order}: still signed in");
+                    lock (told) Assert.That(told, Is.Empty, $"{order}: nothing told after the sign-in");
+                    Assert.That(Session(), Is.Not.Null, $"{order}: the session is open");
+                    if (order == "other") Assert.That(krtu.Track("button", new { name = "x" }), Is.False, "other: B's statistics choice holds");
+                }
+                if (order == "same") Assert.That(server.Count("POST", "/v1/sessions/ses_aaaaaaaaaaaaaaaaaaaa/end"), Is.EqualTo(0), "same: the session was not ended");
+                await krtu.ShutdownAsync();
+            }
+        }
+
         [Test]
         public async Task AReadThatANewerLocalSaveOvertookSaysSo()
         {

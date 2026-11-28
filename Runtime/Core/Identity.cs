@@ -811,6 +811,9 @@ namespace Krtuworks.Internal
         /// <summary>Forgets the player on this device (a guest's key stays: signing in as the guest again reaches it).</summary>
         internal async Task SignOutAsync() => await FinishSignOutAsync(await BeginSignOutAsync());
 
+        /// <summary>The sign-in a sign-out was started for is still the one this instance plays with.</summary>
+        internal bool Holds(SignOutTicket ticket) => tokens?.Subject == ticket.Subject && tokens?.SignIn == ticket.SignIn;
+
         /// <summary>
         /// The first half of a sign-out, before the caller's own work (sending the queue, ending the session):
         /// sign-ins and guests started before it are stopped now, and it names the player it is for.
@@ -830,9 +833,9 @@ namespace Krtuworks.Internal
 
         /// <summary>
         /// The second half: forgets the player the sign-out was started for. A player who signed in while the
-        /// caller was busy stays signed in; the old player's token is revoked either way.
+        /// caller was busy stays signed in; the old player's token is revoked either way. Says whether it signed out.
         /// </summary>
-        internal async Task FinishSignOutAsync(SignOutTicket ticket)
+        internal async Task<bool> FinishSignOutAsync(SignOutTicket ticket)
         {
             bool cleared;
             string? refreshToken;
@@ -843,6 +846,8 @@ namespace Krtuworks.Internal
                 if (cleared)
                 {
                     await Adopt(null);
+                    // Told under the lock: a sign-in waiting for it is told after, so a late notice never follows a newer sign-in.
+                    Emit(new IdentityChange { Type = "signed_out", Reason = "signed_out" });
                     // The same player may have refreshed meanwhile: the token to revoke is the one held now.
                     refreshToken = stored?.Via == "oidc" ? stored.RefreshToken : null;
                 }
@@ -856,7 +861,7 @@ namespace Krtuworks.Internal
                 }
                 catch (KrtuworksException) { /* offline: the token expires on its own */ }
             }
-            if (cleared) Emit(new IdentityChange { Type = "signed_out", Reason = "signed_out" });
+            return cleared;
         }
     }
 
