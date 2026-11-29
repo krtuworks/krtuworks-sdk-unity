@@ -4,6 +4,11 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.0.24 - 2026-11-29
+
+### Changed
+- No change in this package: the SDK packages share one version, and this one fixes the Krtuworks plugin for Unreal Engine.
+
 ## 1.0.23 - 2026-11-29
 
 ### Fixed
