@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Krtuworks.Internal;
 using Newtonsoft.Json;
@@ -419,7 +420,17 @@ namespace Krtuworks.Internal
             if (player != null && await store.GetAsync(FixedKey(player)) != null) await MineAsync();
         }
 
+        /// <summary>One look at a time: two looks at once tell a fix once.</summary>
+        readonly SemaphoreSlim telling = new SemaphoreSlim(1, 1);
+
         async Task TellFixed(string player, List<BugReportView> reports)
+        {
+            await telling.WaitAsync();
+            try { await TellFixedLocked(player, reports); }
+            finally { telling.Release(); }
+        }
+
+        async Task TellFixedLocked(string player, List<BugReportView> reports)
         {
             var kept = await Json.Get<FixedState>(store, FixedKey(player));
             // Another player came in while the record was read: the fixes are theirs to hear when they are back.

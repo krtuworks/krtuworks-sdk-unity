@@ -337,6 +337,47 @@ namespace Krtuworks.Tests
         }
 
         [Test]
+        public async Task TwoLooksAtTheReportsAtOnceTellAFixOnce_ControlTwoLooksOneAfterTheOtherTellItOnce()
+        {
+            foreach (var together in new[] { true, false })
+            {
+                var server = new FakeServer();
+                BugRoutes(server, new Dictionary<string, Kept>());
+                var list = new List<BugReportView> { View("bug_a", "NEW") };
+                server.On("GET", "/v1/me/bug-reports", _ => FakeServer.Ok(new JObject { ["reports"] = JArray.FromObject(list), ["serverTime"] = DateTimeOffset.UtcNow.ToString("o") }));
+                server.GuestRoutes();
+                server.ConfigRoute(new JObject());
+                server.AcceptEvents(new List<JObject>());
+                var store = new HeldReadStore();
+                var krtu = await KrtuworksClient.InitializeAsync(server.Options(extra: o => o.Store = store));
+                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                await krtu.ReadyAsync();
+                await krtu.MyBugReportsAsync();
+                var told = new List<string>();
+                krtu.BugFixed += r => { lock (told) told.Add(r.Id); };
+                list = new List<BugReportView> { View("bug_a", "RESOLVED", "1.0.1") };
+                if (together)
+                {
+                    // The first look holds on the device record; the second starts meanwhile.
+                    store.HoldSuffix = $":bugsFixed:{krtu.Player!.Subject}";
+                    var first = krtu.MyBugReportsAsync();
+                    await store.Reached.Task;
+                    var second = krtu.MyBugReportsAsync();
+                    await Task.Delay(50);
+                    store.Release.TrySetResult(true);
+                    await Task.WhenAll(first, second);
+                }
+                else
+                {
+                    await krtu.MyBugReportsAsync();
+                    await krtu.MyBugReportsAsync();
+                }
+                Assert.That(told, Is.EqualTo(new[] { "bug_a" }), together ? "together: told once" : "one after the other: told once");
+                await krtu.ShutdownAsync();
+            }
+        }
+
+        [Test]
         public async Task APlayersFixIsToldOnceNeverToNoOne_ADeviceThatOnlyReadsThemTellsNothingAtFirst()
         {
             var server = new FakeServer();

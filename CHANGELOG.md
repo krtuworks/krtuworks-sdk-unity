@@ -4,6 +4,11 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.0.23 - 2026-11-29
+
+### Fixed
+- Two calls to `MyBugReportsAsync` at once no longer raise `BugFixed` twice for the same fix.
+
 ## 1.0.22 - 2026-11-29
 
 ### Fixed
