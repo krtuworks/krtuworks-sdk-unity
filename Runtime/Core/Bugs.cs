@@ -408,6 +408,7 @@ namespace Krtuworks.Internal
             var answer = await api.PlayerAsync("/v1/me/bug-reports", new PlayerCall());
             var reports = (answer.Json?["reports"] as JArray)?.ToObject<List<BugReportView>>(JsonSerializer.Create(Json.Settings)) ?? new List<BugReportView>();
             if (player != null) await TellFixed(player, reports);
+            if (subject() != player) throw new KrtuworksException("context_changed", "The player changed while the reports were read; they were dropped.");
             return reports;
         }
 
@@ -420,7 +421,10 @@ namespace Krtuworks.Internal
 
         async Task TellFixed(string player, List<BugReportView> reports)
         {
-            var (newly, state) = NewlyFixed(reports, await Json.Get<FixedState>(store, FixedKey(player)));
+            var kept = await Json.Get<FixedState>(store, FixedKey(player));
+            // Another player came in while the record was read: the fixes are theirs to hear when they are back.
+            if (subject() != player) return;
+            var (newly, state) = NewlyFixed(reports, kept);
             var untold = new HashSet<string>();
             foreach (var report in newly)
             {

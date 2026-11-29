@@ -4,6 +4,12 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.0.22 - 2026-11-29
+
+### Fixed
+- A `MyBugReportsAsync` whose device record was read while the player changed no longer tells `BugFixed` the first player's fix while the next one plays, and no longer counts it as told: the first player hears it when they are back. The call itself ends with `context_changed`.
+- The statistics choice is saved on the device in order: a save started by an earlier read can no longer land after the player's newer choice from `SetTelemetryOptOutAsync` (with a store that may finish writes out of order).
+
 ## 1.0.21 - 2026-11-28
 
 ### Fixed

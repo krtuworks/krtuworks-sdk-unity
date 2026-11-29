@@ -233,6 +233,109 @@ namespace Krtuworks.Tests
             await krtu.ShutdownAsync();
         }
 
+        /// <summary>Holds the next read of a key ending in <c>HoldSuffix</c>; it answers with what was kept when it was asked.</summary>
+        sealed class HeldReadStore : IKrtuStore
+        {
+            readonly MemoryStore inner = new MemoryStore();
+            internal string? HoldSuffix;
+            internal readonly TaskCompletionSource<bool> Reached = new TaskCompletionSource<bool>();
+            internal readonly TaskCompletionSource<bool> Release = new TaskCompletionSource<bool>();
+
+            public async Task<string?> GetAsync(string key)
+            {
+                var value = await inner.GetAsync(key);
+                var suffix = HoldSuffix;
+                if (suffix != null && key.EndsWith(suffix))
+                {
+                    HoldSuffix = null;
+                    Reached.TrySetResult(true);
+                    await Release.Task;
+                }
+                return value;
+            }
+            public Task SetAsync(string key, string value) => inner.SetAsync(key, value);
+            public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+            public Task<IReadOnlyList<string>> KeysAsync(string prefix) => inner.KeysAsync(prefix);
+        }
+
+        static string? SubjectOf(string? authorization)
+        {
+            var parts = (authorization ?? "").Split('.');
+            if (parts.Length < 2) return null;
+            var b64 = parts[1].Replace('-', '+').Replace('_', '/');
+            b64 = b64.PadRight(b64.Length + (4 - b64.Length % 4) % 4, '=');
+            return (string?)JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(b64)))["sub"];
+        }
+
+        [Test]
+        public async Task AFixReadWhileThePlayerChangesIsNotToldToTheNextPlayerAndStaysForTheFirst_ControlWithNothingInBetweenItIsTold()
+        {
+            const string A = "pw_guest_aaaaaaaaaaaa";
+            const string B = "pw_other_bbbbbbbbbbbb";
+            foreach (var order in new[] { "other", "alone" })
+            {
+                var server = new FakeServer();
+                BugRoutes(server, new Dictionary<string, Kept>());
+                server.On("POST", "/oidc/token/revocation", _ => new Reply { Status = 200 });
+                var resolved = false;
+                server.On("GET", "/v1/me/bug-reports", call =>
+                {
+                    var list = SubjectOf(call.Header("authorization")) == A ? new List<BugReportView> { View("bug_a1", resolved ? "RESOLVED" : "NEW", resolved ? "1.0.1" : null) } : new List<BugReportView>();
+                    return FakeServer.Ok(new JObject { ["reports"] = JArray.FromObject(list), ["serverTime"] = DateTimeOffset.UtcNow.ToString("o") });
+                });
+                server.GuestRoutes();
+                server.ConfigRoute(new JObject());
+                server.AcceptEvents(new List<JObject>());
+                var store = new HeldReadStore();
+                var krtu = await KrtuworksClient.InitializeAsync(server.Options(extra: o => o.Store = store));
+                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                await krtu.ReadyAsync();
+                await krtu.MyBugReportsAsync();
+                var told = new List<string>();
+                krtu.BugFixed += r => { lock (told) told.Add($"{r.Id}@{krtu.Player?.Subject}"); };
+                resolved = true;
+                store.HoldSuffix = ":bugsFixed:" + A;
+                var late = krtu.MyBugReportsAsync();
+                await store.Reached.Task;
+                if (order == "other")
+                {
+                    await krtu.SignOutAsync();
+                    var guestTokens = server.RouteFor("POST", "/oidc/token");
+                    var nonce = "";
+                    server.On("POST", "/oidc/token", _ => FakeServer.Ok(FakeServer.TokenAnswer(B, new JObject { ["nonce"] = nonce })));
+                    await krtu.SignInWithAppAsync((url, scheme, cancel) =>
+                    {
+                        var q = new Uri(url).Query.TrimStart('?').Split('&').Select(p => p.Split('=')).ToDictionary(p => p[0], p => Uri.UnescapeDataString(p[1]));
+                        nonce = q["nonce"];
+                        return Task.FromResult($"{scheme}:/callback?code=c&state={q["state"]}&iss={Uri.EscapeDataString("https://id.krtuworks.com/oidc")}");
+                    }, default, false);
+                    await krtu.ReadyAsync();
+                    // The token answer goes back to the guest's, for A's return below.
+                    server.OnAsync("POST", "/oidc/token", guestTokens);
+                }
+                store.Release.SetResult(true);
+                string outcome;
+                try { await late; outcome = "answered"; }
+                catch (KrtuworksException e) { outcome = e.Code; }
+                if (order == "alone")
+                {
+                    Assert.That(outcome, Is.EqualTo("answered"));
+                    lock (told) Assert.That(told, Is.EqualTo(new[] { "bug_a1@" + A }), "alone: told to A");
+                }
+                else
+                {
+                    Assert.That(outcome, Is.EqualTo("context_changed"), "other: A's reports are not handed over while B plays");
+                    lock (told) Assert.That(told, Is.Empty, "other: nothing told while B plays");
+                    await krtu.SignOutAsync();
+                    await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                    await krtu.ReadyAsync();
+                    await krtu.MyBugReportsAsync();
+                    lock (told) Assert.That(told, Is.EqualTo(new[] { "bug_a1@" + A }), "other: told to A once A is back");
+                }
+                await krtu.ShutdownAsync();
+            }
+        }
+
         [Test]
         public async Task APlayersFixIsToldOnceNeverToNoOne_ADeviceThatOnlyReadsThemTellsNothingAtFirst()
         {

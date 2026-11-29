@@ -142,6 +142,8 @@ namespace Krtuworks
         bool optedOut;
         /// <summary>Bumped by each read, set and player change: a read that is overtaken leaves the choice alone.</summary>
         int optOutTurn;
+        /// <summary>The choice's saves on this device, one after another: a later save is never overtaken by an earlier one.</summary>
+        readonly SemaphoreSlim optOutSaves = new SemaphoreSlim(1, 1);
         Dictionary<string, JToken?> experiments = new Dictionary<string, JToken?>();
         string? sessionOwner;
         long countedActive;
@@ -679,7 +681,21 @@ namespace Krtuworks
             Interlocked.Increment(ref optOutTurn);
             // The choice is the player's who made it: one who signed in meanwhile keeps their own.
             if (OptOutKey == key) optedOut = optOut;
-            await store.SetAsync(key, optOut ? "true" : "false");
+            await SaveOptOut(key, optOut, () => true);
+        }
+
+        /// <summary>Saves the choice in turn; <paramref name="still"/> is asked when its turn comes, so a save made stale meanwhile is skipped.</summary>
+        async Task SaveOptOut(string key, bool value, Func<bool> still)
+        {
+            await optOutSaves.WaitAsync();
+            try
+            {
+                if (still()) await store.SetAsync(key, value ? "true" : "false");
+            }
+            finally
+            {
+                optOutSaves.Release();
+            }
         }
 
         string OptOutKey => $"krtu:{options.ClientId}:optout:{identity.Player?.Subject ?? EventQueue.Anon}";
@@ -697,8 +713,9 @@ namespace Krtuworks
             if (identity.Player == null) return;
             var answer = await api.PlayerAsync("/v1/me/telemetry-opt-out", new PlayerCall());
             if (!Current()) return;
-            optedOut = answer.Json?["optedOut"]?.Type == JTokenType.Boolean && (bool)answer.Json["optedOut"]!;
-            await store.SetAsync(key, optedOut ? "true" : "false");
+            var value = answer.Json?["optedOut"]?.Type == JTokenType.Boolean && (bool)answer.Json["optedOut"]!;
+            optedOut = value;
+            await SaveOptOut(key, value, Current);
         }
 
         // ── Progress ──────────────────────────────────────────────────────────

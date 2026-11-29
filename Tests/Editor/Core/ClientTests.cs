@@ -931,6 +931,61 @@ namespace Krtuworks.Tests
             }
         }
 
+        /// <summary>Holds the next write of a key ending in <c>HoldSuffix</c>; a write after it may finish first.</summary>
+        sealed class HeldWriteStore : IKrtuStore
+        {
+            internal readonly MemoryStore Inner = new MemoryStore();
+            internal string? HoldSuffix;
+            internal readonly TaskCompletionSource<bool> Reached = new TaskCompletionSource<bool>();
+            internal readonly TaskCompletionSource<bool> Release = new TaskCompletionSource<bool>();
+
+            public Task<string?> GetAsync(string key) => Inner.GetAsync(key);
+            public async Task SetAsync(string key, string value)
+            {
+                var suffix = HoldSuffix;
+                if (suffix != null && key.EndsWith(suffix))
+                {
+                    HoldSuffix = null;
+                    Reached.TrySetResult(true);
+                    await Release.Task;
+                }
+                await Inner.SetAsync(key, value);
+            }
+            public Task DeleteAsync(string key) => Inner.DeleteAsync(key);
+            public Task<IReadOnlyList<string>> KeysAsync(string prefix) => Inner.KeysAsync(prefix);
+        }
+
+        [Test]
+        public async Task AChoiceSavedOnTheDeviceLandsAfterAnEarlierSaveOfTheSameKeyEvenWhenTheStoreFinishesThemOutOfOrder_ControlInOrder()
+        {
+            const string A = "pw_guest_aaaaaaaaaaaa";
+            foreach (var order in new[] { "late", "in-order" })
+            {
+                var server = new FakeServer();
+                server.GuestRoutes();
+                server.ConfigRoute(new JObject());
+                server.AcceptEvents(new List<JObject>());
+                server.On("GET", "/v1/me/telemetry-opt-out", _ => FakeServer.Ok(new JObject { ["optedOut"] = false, ["updatedAt"] = null }));
+                server.On("PUT", "/v1/me/telemetry-opt-out", _ => FakeServer.Ok(new JObject { ["optedOut"] = true, ["updatedAt"] = Clock.IsoNow() }));
+                var store = new HeldWriteStore();
+                var krtu = await KrtuworksClient.InitializeAsync(server.Options(extra: o => o.Store = store));
+                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                await krtu.ReadyAsync();
+                if (order == "late") store.HoldSuffix = ":optout:" + A;
+                var reading = krtu.GetTelemetryOptOutAsync();
+                if (order == "late") await store.Reached.Task;
+                else await reading;
+                var setting = krtu.SetTelemetryOptOutAsync(true);
+                while (server.Count("PUT", "/v1/me/telemetry-opt-out") == 0) await Task.Delay(5);
+                store.Release.TrySetResult(true);
+                await setting;
+                await reading;
+                var key = (await store.Inner.KeysAsync("")).First(k => k.EndsWith(":optout:" + A));
+                Assert.That(await store.Inner.GetAsync(key), Is.EqualTo("true"), $"{order}: the device keeps the choice the player made");
+                await krtu.ShutdownAsync();
+            }
+        }
+
         [Test]
         public async Task AReadThatANewerLocalSaveOvertookSaysSo()
         {
