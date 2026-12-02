@@ -981,5 +981,269 @@ namespace Krtuworks.Tests
             queue.Post(UiAnswer.Reopen);
             Assert.That((await queue.NextAsync()).Kind, Is.EqualTo(UiAnswerKind.Closed), "control: nothing is taken after the close");
         }
+
+        // ── "What happened?" after a crash ───────────────────────────────────
+
+        const string Me = "pw_guest_aaaaaaaaaaaa";
+        const string Someone = "pw_someoneelse0";
+        const string BugPrefix = "krtu:buried.test.native:bugs:";
+        const string CrashedSession = "ses_crashedsession000000";
+
+        sealed class FakePrompt : IUiCrashPrompt
+        {
+            internal bool Closed;
+            public FakePrompt(UiCrashAnswer answer) => Answer = Task.FromResult(answer);
+            public FakePrompt(Task<UiCrashAnswer> answer) => Answer = answer;
+            public Task<UiCrashAnswer> Answer { get; }
+            public void Close() => Closed = true;
+        }
+
+        /// <summary>A device store that runs <see cref="OnBugKeys"/> once, the first time a bug report reads its queue.</summary>
+        sealed class HookStore : IKrtuStore
+        {
+            readonly IKrtuStore inner;
+            internal Func<Task>? OnBugKeys;
+            internal HookStore(IKrtuStore inner) => this.inner = inner;
+            public Task<string?> GetAsync(string key) => inner.GetAsync(key);
+            public Task SetAsync(string key, string value) => inner.SetAsync(key, value);
+            public Task DeleteAsync(string key) => inner.DeleteAsync(key);
+            public async Task<IReadOnlyList<string>> KeysAsync(string prefix)
+            {
+                var hook = OnBugKeys;
+                if (hook != null && prefix.StartsWith(BugPrefix, StringComparison.Ordinal))
+                {
+                    OnBugKeys = null;
+                    await hook();
+                }
+                return await inner.KeysAsync(prefix);
+            }
+        }
+
+        /// <summary>A host with the crash corner: it answers the corner with <c>corner</c> and each form with the next reply.</summary>
+        sealed class CrashHost : IUiHost, IUiCrashHost
+        {
+            readonly UiCrashAnswer corner;
+            readonly Queue<Func<CrashScreen, Task<UiAnswer>>> replies;
+            internal readonly List<UiScreen> Shown = new List<UiScreen>();
+            internal readonly List<string> Notices = new List<string>();
+            internal int Corners;
+            /// <summary>What happens while the corner is up, before it answers.</summary>
+            internal Func<Task>? WhileCornerIsUp;
+
+            internal CrashHost(UiCrashAnswer corner, params Func<CrashScreen, Task<UiAnswer>>[] replies)
+            {
+                this.corner = corner;
+                this.replies = new Queue<Func<CrashScreen, Task<UiAnswer>>>(replies);
+            }
+
+            public IUiDialog Show(UiScreen screen)
+            {
+                Shown.Add(screen);
+                var dialog = new FakeDialog();
+                if (replies.Count == 0) throw new InvalidOperationException("no reply scripted for the form");
+                var reply = replies.Dequeue();
+                _ = Task.Run(async () => dialog.Answers.Post(await reply((CrashScreen)screen)));
+                return dialog;
+            }
+
+            public IUiReminder Remind() => new FakeReminder();
+            public IUiCrashPrompt AskCrash()
+            {
+                Corners += 1;
+                if (WhileCornerIsUp == null) return new FakePrompt(corner);
+                var during = WhileCornerIsUp;
+                return new FakePrompt(Task.Run(async () =>
+                {
+                    await during();
+                    return corner;
+                }));
+            }
+            public void Notice(string text) => Notices.Add(text);
+        }
+
+        static Func<CrashScreen, Task<UiAnswer>> Sends(string text) => _ => Task.FromResult(UiAnswer.Send(text));
+
+        /// <summary>[injected] The last launch ended in front of <paramref name="owner"/> (null: nobody); a crash cannot be made on demand. The server holds bug reports so they stay on the device.</summary>
+        static async Task<(KrtuworksClient Krtu, MemoryStore Store)> CrashedStart(FakeServer server, string? owner, bool loop = false, JObject? config = null)
+        {
+            server.GuestRoutes();
+            server.On("POST", "/v1/me/bug-reports", _ => new Reply { Status = 503, Json = new JObject { ["error"] = new JObject { ["code"] = "unavailable", ["message"] = "later" } } });
+            var store = new MemoryStore();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var launch = new Launch { Id = Guid.NewGuid().ToString(), Owner = owner ?? EventQueue.Anon, Build = "1.0.0", SessionId = CrashedSession, StartedAt = now - (loop ? 100_000 : 400_000), BeatAt = now - (loop ? 90_000 : 300_000), Foreground = true };
+            await store.SetAsync("krtu:buried.test.native:launch:" + launch.Id, Json.Write(launch));
+            if (loop) await store.SetAsync("krtu:buried.test.native:crashLoop", Json.Write(new CrashLoopState { Ends = new List<long> { now - 200_000 } }));
+            var krtu = await Start(server, store, config);
+            await krtu.SignInAsGuestAsync("2000-01-01", KrtuworksClient.CurrentTerms);
+            await krtu.ReadyAsync();
+            return (krtu, store);
+        }
+
+        /// <summary>What waits on this device as bug reports for <paramref name="player"/>: category and description.</summary>
+        static async Task<List<(string Category, string Description)>> WaitingBugs(MemoryStore store, string player)
+        {
+            var found = new List<(string, string)>();
+            foreach (var key in await store.KeysAsync($"{BugPrefix}{player}:"))
+            {
+                var body = Json.Read<WaitingBug>(await store.GetAsync(key))!.Body;
+                found.Add(((string)body["category"]!, (string)body["description"]!));
+            }
+            return found;
+        }
+
+        [Test]
+        public async Task AfterACrashInFrontOfThePlayerTheCornerAsksAndTheAnswerGoesAsACrashBugReportOnce_ControlTheNextLaunchDoesNotAskAboutTheSameCrash()
+        {
+            var server = new FakeServer();
+            var (krtu, store) = await CrashedStart(server, Me);
+            Assert.That(krtu.CrashedLastTime!.Subject, Is.EqualTo(Me), "the launch's player is told with the crash");
+            var memory = new MemoryStore();
+            var first = new CrashHost(UiCrashAnswer.Tell, Sends("  I opened the map while digging.  "));
+            Assert.That(await new KrtuworksUi(krtu, first, Opts(memory)).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Sent));
+            Assert.That(await WaitingBugs(store, Me), Is.EqualTo(new[] { ("CRASH", "I opened the map while digging.") }));
+            var kept = Json.Read<WaitingBug>(await store.GetAsync((await store.KeysAsync($"{BugPrefix}{Me}:")).Single()))!.Body;
+            Assert.That((string?)kept["crashSessionId"], Is.EqualTo(CrashedSession), "the answer names the crashed session");
+            Assert.That(first.Shown.Select(x => x.Kind), Is.EqualTo(new[] { UiScreenKind.Crash }));
+            Assert.That(((CrashScreen)first.Shown[0]).Problem, Is.Null);
+            Assert.That(first.Notices, Is.EqualTo(new[] { "Sent. Thanks." }));
+            var again = new CrashHost(UiCrashAnswer.Tell);
+            Assert.That(await new KrtuworksUi(krtu, again, Opts(memory)).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Skipped));
+            Assert.That(again.Corners, Is.EqualTo(0));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task TheCrashQuestionIsAskedByEnsurePlayerItself_NotAskedForACrashLoopAnotherPlayersLaunchTheOptionOffBugReportsOffOrAHostWithoutTheCorner_ControlEachWithTheConditionLiftedAsks()
+        {
+            var server = new FakeServer();
+            async Task<int> Asks(string? owner, bool loop = false, Action<KrtuworksUiOptions>? extra = null, bool withCorner = true, JObject? config = null)
+            {
+                var (krtu, _) = await CrashedStart(server, owner, loop, config);
+                try
+                {
+                    var corner = new CrashHost(UiCrashAnswer.Later);
+                    IUiHost host = withCorner ? (IUiHost)corner : Script();
+                    var result = await new KrtuworksUi(krtu, host, Opts(extra: extra)).AskAfterCrashAsync();
+                    return result == UiCrashResult.Skipped ? 0 : corner.Corners;
+                }
+                finally
+                {
+                    await krtu.ShutdownAsync();
+                }
+            }
+            Assert.That(await Asks(Me, loop: true), Is.EqualTo(0));
+            Assert.That(await Asks(Someone), Is.EqualTo(0));
+            Assert.That(await Asks(Me, extra: o => o.AskAfterCrash = false), Is.EqualTo(0));
+            Assert.That(await Asks(Me, withCorner: false), Is.EqualTo(0));
+            Assert.That(await Asks(Me, config: new JObject { ["modules"] = new JObject { ["bugReports"] = false } }), Is.EqualTo(0));
+            Assert.That(await Asks(Me), Is.EqualTo(1), "control: this player's crash is asked about");
+            Assert.That(await Asks(null), Is.EqualTo(1), "control: a launch with nobody playing is asked about the one who plays now");
+
+            // Through EnsurePlayerAsync: the question comes without the game calling it.
+            var (krtu2, store) = await CrashedStart(server, Me);
+            var viaEnsure = new CrashHost(UiCrashAnswer.Later);
+            Assert.That((await new KrtuworksUi(krtu2, viaEnsure, Opts()).EnsurePlayerAsync()).Outcome, Is.EqualTo(UiOutcome.SignedIn));
+            await Until(() => viaEnsure.Corners == 1, "the corner showed");
+            await Task.Delay(50);
+            Assert.That(await WaitingBugs(store, Me), Is.Empty, "Not now sends nothing");
+            await krtu2.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task TooManyReportsWaiting_TheFormComesBackWithWhyAndASecondAnswerGoes_ControlAnotherPlayerSigningInWhileTheFormIsOpenSendsNothing()
+        {
+            var server = new FakeServer();
+            var (krtu, store) = await CrashedStart(server, Me);
+            for (var i = 0; i < 20; i++)
+                await store.SetAsync($"{BugPrefix}{Me}:filler{i}", Json.Write(new WaitingBug { ReportId = $"filler{i}", MadeAt = 1, Body = new JObject { ["category"] = "OTHER", ["description"] = "filler" } }));
+            var retried = new CrashHost(
+                UiCrashAnswer.Tell,
+                Sends("first"),
+                async _ =>
+                {
+                    foreach (var key in (await store.KeysAsync($"{BugPrefix}{Me}:filler"))) await store.DeleteAsync(key);
+                    return UiAnswer.Send("second");
+                });
+            Assert.That(await new KrtuworksUi(krtu, retried, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Sent));
+            Assert.That(retried.Shown.Select(x => ((CrashScreen)x).Problem), Is.EqualTo(new[] { null, "Too many reports are waiting to be sent. Try again later." }));
+            Assert.That(retried.Shown.Select(x => ((CrashScreen)x).Text), Is.EqualTo(new[] { "", "first" }), "the form comes back with what the player wrote");
+            Assert.That(await WaitingBugs(store, Me), Is.EqualTo(new[] { ("CRASH", "second") }), "the first answer never went");
+            await krtu.ShutdownAsync();
+
+            var (other, otherStore) = await CrashedStart(server, Me);
+            var switched = new CrashHost(UiCrashAnswer.Tell, async _ =>
+            {
+                await other.SignOutAsync();
+                return UiAnswer.Send("not mine");
+            });
+            Assert.That(await new KrtuworksUi(other, switched, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Cancelled));
+            Assert.That(await WaitingBugs(otherStore, Me), Is.Empty, "nothing for the player who left");
+            Assert.That(switched.Notices, Is.Empty);
+            await other.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task TheFormIgnoresAnEmptyAnswerAndCutsTheWordsAt4000_ControlBackingOutSendsNothing()
+        {
+            var server = new FakeServer();
+            var (krtu, store) = await CrashedStart(server, Me);
+            var host = new CrashHost(UiCrashAnswer.Tell, Sends("   "), Sends(new string('x', 4100)));
+            Assert.That(await new KrtuworksUi(krtu, host, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Sent));
+            Assert.That(host.Shown.Count, Is.EqualTo(2), "an empty answer asks again");
+            Assert.That((await WaitingBugs(store, Me)).Single().Description.Length, Is.EqualTo(4000));
+            await krtu.ShutdownAsync();
+
+            var (back, backStore) = await CrashedStart(server, Me);
+            var cancelled = new CrashHost(UiCrashAnswer.Tell, _ => Task.FromResult(UiAnswer.Continue));
+            Assert.That(await new KrtuworksUi(back, cancelled, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Cancelled));
+            Assert.That(await WaitingBugs(backStore, Me), Is.Empty);
+            await back.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task AnotherPlayerWhileTheCornerIsUpOrBeforeARefusedAnswerIsShownAgainSeesNothingAndNothingGoesForThem_ControlTheSamePlayerSeesTheirWordsAgain()
+        {
+            var server = new FakeServer();
+            // The corner: the player leaves while it is up, then Tell them.
+            var (krtu, store) = await CrashedStart(server, Me);
+            var corner = new CrashHost(UiCrashAnswer.Tell) { WhileCornerIsUp = () => krtu.SignOutAsync() };
+            Assert.That(await new KrtuworksUi(krtu, corner, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Cancelled));
+            Assert.That(corner.Shown, Is.Empty, "no form for whoever plays now");
+            Assert.That(await WaitingBugs(store, Me), Is.Empty);
+            await krtu.ShutdownAsync();
+
+            // A refused answer while the player leaves [injected: the sign-out starts as the report reads the device's queue]: the words are not shown again.
+            server.GuestRoutes();
+            var goneStore = new MemoryStore();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            var launch = new Launch { Id = Guid.NewGuid().ToString(), Owner = Me, Build = "1.0.0", SessionId = CrashedSession, StartedAt = now - 400_000, BeatAt = now - 300_000, Foreground = true };
+            await goneStore.SetAsync("krtu:buried.test.native:launch:" + launch.Id, Json.Write(launch));
+            for (var i = 0; i < 20; i++)
+                await goneStore.SetAsync($"{BugPrefix}{Me}:filler{i}", Json.Write(new WaitingBug { ReportId = $"filler{i}", MadeAt = 1, Body = new JObject { ["category"] = "OTHER", ["description"] = "filler" } }));
+            var hooked = new HookStore(goneStore);
+            server.ConfigRoute(new JObject());
+            var gone = await KrtuworksClient.InitializeAsync(server.Options(goneStore, extra: o => { o.Delay = Fast; o.Store = hooked; }));
+            await gone.SignInAsGuestAsync("2000-01-01", KrtuworksClient.CurrentTerms);
+            await gone.ReadyAsync();
+            var refused = new CrashHost(UiCrashAnswer.Tell, Sends("private words written by A"));
+            hooked.OnBugKeys = async () =>
+            {
+                _ = gone.SignOutAsync();
+                for (var waited = 0; gone.Player != null && waited < 2000; waited += 10) await Task.Delay(10);
+            };
+            Assert.That(await new KrtuworksUi(gone, refused, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Cancelled));
+            Assert.That(gone.Player, Is.Null, "the sign-out happened while the report was being kept");
+            Assert.That(refused.Shown.Select(x => ((CrashScreen)x).Text), Is.EqualTo(new[] { "" }), "the words are not shown to anyone else");
+            await gone.ShutdownAsync();
+
+            // Control: the same player gets the form back with their words.
+            var (same, sameStore) = await CrashedStart(server, Me);
+            for (var i = 0; i < 20; i++)
+                await sameStore.SetAsync($"{BugPrefix}{Me}:filler{i}", Json.Write(new WaitingBug { ReportId = $"filler{i}", MadeAt = 1, Body = new JObject { ["category"] = "OTHER", ["description"] = "filler" } }));
+            var back = new CrashHost(UiCrashAnswer.Tell, Sends("my words"), _ => Task.FromResult(UiAnswer.Continue));
+            Assert.That(await new KrtuworksUi(same, back, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Cancelled));
+            Assert.That(back.Shown.Select(x => ((CrashScreen)x).Text), Is.EqualTo(new[] { "", "my words" }));
+            await same.ShutdownAsync();
+        }
     }
 }

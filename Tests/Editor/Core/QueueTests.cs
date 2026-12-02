@@ -27,7 +27,7 @@ namespace Krtuworks.Tests
             var opts = Resolved.From(server.Options(store));
             var clock = new Clock();
             var identity = new Identity(opts, store, store, server, clock, null);
-            if (signIn) await identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v1", false);
+            if (signIn) await identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
             var api = new Api(opts, identity, server, clock);
             string? Subject() => identity.Player?.Subject;
             return new Rig
@@ -356,7 +356,7 @@ namespace Krtuworks.Tests
             var server = new FakeServer();
             var rig = await Build(server, signIn: false);
             await rig.Progress.ReportScoreAsync("latest", 42, null, false);
-            await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v1", false);
+            await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
             await rig.Progress.MoveAsync(EventQueue.Anon, rig.Owner);
             Assert.That(await rig.Progress.WaitingAsync(EventQueue.Anon), Is.Zero);
             Assert.That(await rig.Progress.WaitingAsync(rig.Owner), Is.EqualTo(1));
@@ -370,7 +370,7 @@ namespace Krtuworks.Tests
             await rig.Progress.ReportAsync("add", "coins", 3);
             await rig.Progress.UnlockAsync("tutorial");
             Assert.That((await rig.Progress.FlushAsync()).StoppedBy, Is.EqualTo("signed_out"));
-            await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v1", false);
+            await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
             await rig.Progress.MoveAsync(EventQueue.Anon, rig.Owner);
             Assert.That(await rig.Progress.WaitingAsync(EventQueue.Anon), Is.Zero);
             Assert.That(await rig.Progress.WaitingAsync(rig.Owner), Is.EqualTo(2));
@@ -468,7 +468,7 @@ namespace Krtuworks.Tests
             var server = new FakeServer();
             var rig = await Build(server, signIn: false);
             rig.Events.Add("screen_view", new JObject { ["screen"] = "age" }, null, null, null);
-            await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v1", false);
+            await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
             rig.Events.Add("screen_view", new JObject { ["screen"] = "menu" }, null, null, null);
             await rig.Events.MoveAsync(EventQueue.Anon, rig.Owner);
             Assert.That(await rig.Events.SizeAsync(EventQueue.Anon), Is.Zero);

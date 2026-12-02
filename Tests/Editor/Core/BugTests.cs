@@ -14,7 +14,7 @@ namespace Krtuworks.Tests
     /// <summary>Bug reports from the game (krtuworks-sdk-js/test/bugs.test.ts).</summary>
     public class BugTests
     {
-        const string Terms = "TERMS:v1 PRIVACY:v1";
+        const string Terms = "TERMS:v1 PRIVACY:v2";
         static readonly byte[] Png = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3 };
 
         sealed class Kept

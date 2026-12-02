@@ -13,7 +13,7 @@ namespace Krtuworks.Tests
 {
     public class ClientTests
     {
-        const string Terms = "TERMS:v1 PRIVACY:v1";
+        const string Terms = "TERMS:v1 PRIVACY:v2";
 
         static async Task<KrtuworksException> Throws(Func<Task> work, string code)
         {

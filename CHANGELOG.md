@@ -4,6 +4,23 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.1.0 - 2026-12-02
+
+### Added
+- Crash reports (the `crashReports` module). Exceptions the game does not catch (the Unity log's exceptions, unhandled exceptions and unobserved task exceptions) are reported by the SDK; `ReportCrashAsync(exception, new CrashReportInput { Handled, Level, Position })` reports one the game caught. The crash itself (its type, message, stack, device, memory, build) always goes; the level, the place, the last events and log lines only while the player's statistics are on. A report waits on the device and is sent when it can be, like a bug report. Turn the automatic capture off with `CaptureCrashes = false` in `KrtuworksUnityOptions`.
+- Pictures: while the player's statistics and the studio's crash media are on, a crash report carries a screenshot and the last 15 seconds as small frames (1 or 2 a second, the studio's choice), when the server asks for them. A frame older than 15 seconds (after time in the background) is left out, and so is a picture drawn while another player signed in.
+- Hangs: a main loop that stops for the studio's threshold (5 seconds by default) while the app is in front is reported, at most once a minute (not in WebGL builds).
+- Native crashes in Windows standalone builds: the player's crash folder is found at the next launch and reported as a native crash, then its minidump is sent when the server asks for it; the folder is removed once the dump is taken or refused for good.
+- `CrashedLastTime`: how the last launch ended when the app ended in front of the player without closing, and `CrashLoop` when two launches in a row ended so within their first 30 seconds. Such a launch is reported only with evidence: a native dump, or a low-memory warning just before the end (reported as out of memory).
+- `MyCrashesAsync()` and `CrashFixed`: the player's crash issues and the build a fix shipped in, told once.
+- The validator sends a test crash (`crash_report`).
+- Ready-made screens: after the game closed unexpectedly in front of the player, the next launch asks in a corner what they were doing; the answer goes as a `CRASH` bug report (`CrashScreen`, "What happened?"). Once per crash, not in a crash loop, not while bug reports are off. `CrashedLastTime.Subject` and `SessionId` are the player and the session of that launch; the answer names the session (`BugReportInput.CrashSessionId`), so the crash's issue lists it. Turn it off with `AskAfterCrash = false`; a game drawing its own screens gets it by also implementing `IUiCrashHost` (`AskCrash()`, and `Notice(text)` for "Sent. Thanks.") on its host.
+
+### Changed
+- A new guest accepts the current terms `TERMS:v1 PRIVACY:v2` (the Privacy Notice's version 2). A new guest of an earlier SDK version is refused with `terms_required`, which names them; a device that already played is not asked again.
+- The validator's `sentry` check is now `crash_report`.
+- `FlushAsync` also sends crash reports (`SendResult.Crashes`), and `WaitingAsync` counts them (`CrashReports`).
+
 ## 1.0.24 - 2026-11-29
 
 ### Changed

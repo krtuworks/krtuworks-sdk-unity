@@ -36,7 +36,7 @@ namespace Krtuworks.Internal
         internal static readonly string[] Modules =
         {
             "sessions", "progression", "combat", "economy", "items", "ui", "performance", "settings", "errors",
-            "bugReports", "achievements", "stats", "leaderboards", "presence", "cloudSave", "remoteConfig", "abTests", "customEvents",
+            "bugReports", "crashReports", "achievements", "stats", "leaderboards", "presence", "cloudSave", "remoteConfig", "abTests", "customEvents",
             "positions",
         };
 
@@ -100,6 +100,9 @@ namespace Krtuworks.Internal
                 .ToList();
             return mine.FirstOrDefault(s => s.Mode == "ALL") ?? mine.FirstOrDefault(s => s.Mode == "TELEMETRY");
         }
+
+        /// <summary>What the SDK captures around a crash: the studio's settings, the server's defaults before any are read.</summary>
+        internal CrashSettings CrashSettings() => Internal.CrashSettings.From(stored?.Value);
 
         internal JToken? Get(string key) => Config != null && Config.TryGetValue(key, out var value) ? value : null;
 

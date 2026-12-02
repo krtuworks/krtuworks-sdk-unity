@@ -15,6 +15,8 @@ namespace Krtuworks.Unity
         internal UiAnswer? Back;
         internal readonly List<Texture2D> Textures = new List<Texture2D>();
         internal IVisualElementScheduledItem? Ticker;
+        /// <summary>What to let go of when the screen goes (the platform keyboard).</summary>
+        internal Action? Dispose;
     }
 
     /// <summary>What every screen needs from its host.</summary>
@@ -24,6 +26,8 @@ namespace Krtuworks.Unity
         internal Action<UiAnswer> Answer = _ => { };
         /// <summary>Opens an address in the system browser; null where there is none.</summary>
         internal Action<string>? OpenUrl;
+        /// <summary>Text is typed on the platform's own keyboard, opened by the field (consoles).</summary>
+        internal bool PlatformKeyboard;
         internal Func<long> NowMs = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
     }
 
@@ -122,6 +126,7 @@ namespace Krtuworks.Unity
                 case ErrorScreen error: return Error(error, c);
                 case WaitingScreen waiting: return Waiting(waiting, c);
                 case DeviceScreen device: return Device(device, c);
+                case CrashScreen crash: return Crash(crash, c);
                 default: throw new ArgumentException($"no drawing for {screen.GetType().Name}", nameof(screen));
             }
         }
@@ -364,6 +369,79 @@ namespace Krtuworks.Unity
             drawn.Card.Add(newCode);
             drawn.Card.Add(MakeButton(c.Texts.Get("device.cancel"), () => c.Answer(UiAnswer.Cancel), ghost: true));
             drawn.Focus = newCode;
+            return drawn;
+        }
+
+        const int CrashTextMax = 4000;
+
+        /// <summary>
+        /// "What happened?": one field of up to 4000 characters, Send off while it is empty. On a console the field is a button that
+        /// opens the platform's keyboard, and the typed text is read back while the keyboard shows.
+        /// </summary>
+        static DrawnScreen Crash(CrashScreen screen, DrawContext c)
+        {
+            var drawn = new DrawnScreen { Card = Card(false), Back = UiAnswer.Continue };
+            drawn.Card.Add(Text(c.Texts.Get("crash.title"), "kw-title"));
+            if (!string.IsNullOrEmpty(screen.Problem)) drawn.Card.Add(Text(screen.Problem!, "kw-problem"));
+            var typed = screen.Text;
+            var send = MakeButton(c.Texts.Get("crash.send"), () => c.Answer(UiAnswer.Send(typed)));
+            send.SetEnabled(typed.Trim().Length > 0);
+            void Typed(string text)
+            {
+                typed = text;
+                send.SetEnabled(text.Trim().Length > 0);
+            }
+            var area = Box("kw-area-box");
+            if (c.PlatformKeyboard)
+            {
+                var label = Text(typed.Length > 0 ? typed : c.Texts.Get("crash.type", ("button", c.Texts.Get("hint.selectButton"))), "kw-area-console");
+                var field = new Button();
+                field.AddToClassList("kw-area");
+                field.Add(label);
+                TouchScreenKeyboard? keyboard = null;
+                field.clicked += () =>
+                {
+                    keyboard = TouchScreenKeyboard.Open(typed, TouchScreenKeyboardType.Default, true, true, false, false, c.Texts.Get("crash.placeholder"), CrashTextMax);
+                };
+                drawn.Ticker = drawn.Card.schedule.Execute(() =>
+                {
+                    if (keyboard == null) return;
+                    Typed(keyboard.text.Length > CrashTextMax ? keyboard.text.Substring(0, CrashTextMax) : keyboard.text);
+                    label.text = typed.Length > 0 ? typed : c.Texts.Get("crash.type", ("button", c.Texts.Get("hint.selectButton")));
+                    if (keyboard.status != TouchScreenKeyboard.Status.Visible) keyboard = null;
+                });
+                drawn.Ticker.Every(150);
+                drawn.Dispose = () =>
+                {
+                    if (keyboard != null) keyboard.active = false;
+                    keyboard = null;
+                };
+                area.Add(field);
+                drawn.Focus = field;
+            }
+            else
+            {
+                var field = new TextField { multiline = true, maxLength = CrashTextMax };
+                field.SetValueWithoutNotify(typed);
+                field.AddToClassList("kw-area");
+                var placeholder = Text(c.Texts.Get("crash.placeholder"), "kw-area-placeholder");
+                placeholder.pickingMode = PickingMode.Ignore;
+                placeholder.style.display = typed.Length == 0 ? DisplayStyle.Flex : DisplayStyle.None;
+                field.RegisterValueChangedCallback(e =>
+                {
+                    Typed(field.value);
+                    placeholder.style.display = field.value.Length == 0 ? DisplayStyle.Flex : DisplayStyle.None;
+                });
+                area.Add(field);
+                area.Add(placeholder);
+                drawn.Focus = field;
+            }
+            drawn.Card.Add(area);
+            drawn.Card.Add(Text(c.Texts.Get("crash.note"), "kw-note"));
+            var buttons = Box("kw-buttons");
+            buttons.Add(MakeButton(c.Texts.Get("crash.cancel"), () => c.Answer(UiAnswer.Continue), ghost: true));
+            buttons.Add(send);
+            drawn.Card.Add(buttons);
             return drawn;
         }
 

@@ -101,6 +101,20 @@ namespace Krtuworks
         /// counts frames instead: WebGL has no threads, so a timer would never fire there.
         /// </summary>
         public Func<TimeSpan, System.Threading.CancellationToken, System.Threading.Tasks.Task>? Delay;
+        /// <summary>
+        /// Whether the engine layer reports errors the game did not catch (Unity: the log's exceptions, the AppDomain's unhandled
+        /// exceptions, unobserved task exceptions). Default true. <see cref="KrtuworksClient.ReportCrashAsync"/> works either way.
+        /// </summary>
+        public bool CaptureCrashes = true;
+        /// <summary>
+        /// Watches the main loop for a hang (the engine layer calls <see cref="KrtuworksClient.StampMainLoop"/> every frame) on a
+        /// timer thread. Default true; off where there are no threads (WebGL).
+        /// </summary>
+        public bool HangWatch = true;
+        /// <summary>The engine's picture of the game, for a crash report's screenshot and frame sequence; none = no pictures.</summary>
+        public ICrashCapture? CrashCapture;
+        /// <summary>Where the platform leaves a native crash's dump for the next launch (Windows standalone); none = no dumps.</summary>
+        public ICrashDumpSource? CrashDumps;
     }
 
     /// <summary>
@@ -238,6 +252,10 @@ namespace Krtuworks.Internal
         /// <summary>The app needs the server on the very first launch (`firstLaunch: "online"`).</summary>
         internal bool FirstLaunchOnline;
         internal Func<TimeSpan, System.Threading.CancellationToken, System.Threading.Tasks.Task> Delay = System.Threading.Tasks.Task.Delay;
+        internal bool CaptureCrashes;
+        internal bool HangWatch;
+        internal ICrashCapture? CrashCapture;
+        internal ICrashDumpSource? CrashDumps;
 
         /// <summary>The app is a game (type GAME): levels, deaths and the platform's services are used.</summary>
         internal bool Game => Type == "GAME";
@@ -276,6 +294,10 @@ namespace Krtuworks.Internal
                 PositionSampleSeconds = PositionSampler.Interval(o.PositionSampleSeconds),
                 FirstLaunchOnline = string.Equals(o.Config.FirstLaunch, "online", StringComparison.OrdinalIgnoreCase),
                 Delay = o.Delay ?? System.Threading.Tasks.Task.Delay,
+                CaptureCrashes = o.CaptureCrashes,
+                HangWatch = o.HangWatch,
+                CrashCapture = o.CrashCapture,
+                CrashDumps = o.CrashDumps,
             };
         }
     }

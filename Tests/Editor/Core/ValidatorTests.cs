@@ -24,6 +24,7 @@ namespace Krtuworks.Tests
             internal byte[]? Stored;
             internal readonly List<JObject> Ops = new List<JObject>();
             internal readonly List<JObject> Reports = new List<JObject>();
+            internal readonly List<JObject> Crashes = new List<JObject>();
             internal Func<FakeCall, Reply>? SessionOpen;
             internal Func<byte[], byte[]> ReadBack = b => b;
         }
@@ -94,6 +95,11 @@ namespace Krtuworks.Tests
                 lock (d.Reports) d.Reports.Add(call.Json!);
                 return new Reply { Status = 201, Json = new JObject { ["created"] = true, ["report"] = new JObject { ["id"] = "bug_aaaaaaaaaaaaaaaaaaaa" } } };
             });
+            server.On("POST", "/v1/me/crashes", call =>
+            {
+                lock (d.Crashes) d.Crashes.Add(call.Json!);
+                return new Reply { Status = 201, Json = new JObject { ["created"] = true, ["report"] = new JObject { ["id"] = "crr_aaaaaaaaaaaaaaaaaaaa", ["wants"] = new JObject { ["screenshot"] = false, ["replay"] = false, ["dump"] = false } } } };
+            });
             return d;
         }
 
@@ -143,7 +149,7 @@ namespace Krtuworks.Tests
             var bad = await KrtuworksValidator.ValidateAsync(server.Options());
             Assert.That(bad.Ok, Is.False);
             Assert.That(Statuses(bad)["config"], Is.EqualTo("FAILED"));
-            foreach (var key in new[] { "sign_in", "session", "events", "remote_config", "cloud_save", "progress", "bug_report" }) Assert.That(Statuses(bad)[key], Is.EqualTo("SKIPPED"), key);
+            foreach (var key in new[] { "sign_in", "session", "events", "remote_config", "cloud_save", "progress", "bug_report", "crash_report" }) Assert.That(Statuses(bad)[key], Is.EqualTo("SKIPPED"), key);
             Assert.That(server.Calls, Is.Empty);
             var good = await KrtuworksValidator.ValidateAsync(Options(server));
             Assert.That(good.Ok, Is.True, string.Join("; ", good.Checks.Select(c => $"{c.Key} {c.Status} {c.Detail}")));
@@ -156,8 +162,8 @@ namespace Krtuworks.Tests
             var d = Routes(server);
             var report = await KrtuworksValidator.ValidateAsync(Options(server));
             Assert.That(report.Ok, Is.True, string.Join("; ", report.Checks.Select(c => $"{c.Key} {c.Status} {c.Detail}")));
-            Assert.That(report.Checks.Select(c => c.Key), Is.EqualTo(new[] { "config", "build", "platform", "sign_in", "session", "events", "remote_config", "cloud_save", "progress", "bug_report", "sentry" }));
-            Assert.That(report.Checks.Where(c => c.Status != "PASSED").Select(c => c.Key), Is.EqualTo(new[] { "sentry" }));
+            Assert.That(report.Checks.Select(c => c.Key), Is.EqualTo(new[] { "config", "build", "platform", "sign_in", "session", "events", "remote_config", "cloud_save", "progress", "bug_report", "crash_report" }));
+            Assert.That(report.Checks.Where(c => c.Status != "PASSED").Select(c => c.Key), Is.Empty);
             Assert.That(server.Count("POST", "/v1/sessions"), Is.EqualTo(1));
             Assert.That(server.Count("POST", "/v1/sessions/ses_aaaaaaaaaaaaaaaaaaaa/heartbeat"), Is.EqualTo(1));
             Assert.That(server.Count("POST", "/v1/sessions/ses_aaaaaaaaaaaaaaaaaaaa/end"), Is.EqualTo(1));
@@ -165,6 +171,7 @@ namespace Krtuworks.Tests
             Assert.That(server.Calls.First(c => c.Method == "PUT").Header("if-none-match"), Is.EqualTo("*"), "an empty slot is written as new");
             Assert.That(d.Ops.Select(o => ((string?)o["type"], (string?)o["key"])), Is.EqualTo(new[] { ("unlock", "first_win") }));
             Assert.That((string?)d.Reports.Single()["category"], Is.EqualTo("OTHER"));
+            Assert.That(((string?)d.Crashes.Single()["exceptionType"], (bool?)d.Crashes.Single()["handled"]), Is.EqualTo(("System.InvalidOperationException", true)));
             var reads = server.Calls.Where(c => c.Path == "/v1/apps/buried/config").ToList();
             Assert.That(reads.Count, Is.GreaterThanOrEqualTo(2));
             Assert.That(reads.All(r => r.Query.TryGetValue("build", out var b) && b == "1.0.0"), Is.True, "the config read names the build in its query");
@@ -192,13 +199,14 @@ namespace Krtuworks.Tests
         public async Task AModuleTheOwnerSwitchedOffIsSkippedNotFailed_ControlTheModuleThatIsOnStillRuns()
         {
             var server = new FakeServer();
-            Routes(server, new ServerState { ModuleConfig = new JObject { ["modules"] = new JObject { ["sessions"] = false, ["cloudSave"] = false, ["achievements"] = false, ["bugReports"] = false } } });
+            Routes(server, new ServerState { ModuleConfig = new JObject { ["modules"] = new JObject { ["sessions"] = false, ["cloudSave"] = false, ["achievements"] = false, ["bugReports"] = false, ["crashReports"] = false } } });
             var report = await KrtuworksValidator.ValidateAsync(Options(server));
             Assert.That(report.Ok, Is.True);
             var s = Statuses(report);
-            Assert.That((s["session"], s["cloud_save"], s["progress"], s["bug_report"], s["events"]), Is.EqualTo(("SKIPPED", "SKIPPED", "SKIPPED", "SKIPPED", "PASSED")));
+            Assert.That((s["session"], s["cloud_save"], s["progress"], s["bug_report"], s["crash_report"], s["events"]), Is.EqualTo(("SKIPPED", "SKIPPED", "SKIPPED", "SKIPPED", "SKIPPED", "PASSED")));
             Assert.That(server.Count("POST", "/v1/sessions"), Is.EqualTo(0));
             Assert.That(server.Count("POST", "/v1/me/bug-reports"), Is.EqualTo(0));
+            Assert.That(server.Count("POST", "/v1/me/crashes"), Is.EqualTo(0));
         }
 
         [Test]
@@ -265,7 +273,7 @@ namespace Krtuworks.Tests
             Assert.That(report.Ok, Is.False);
             var s = Statuses(report);
             Assert.That(s["sign_in"], Is.EqualTo("FAILED"));
-            foreach (var key in new[] { "session", "events", "remote_config", "cloud_save", "progress", "bug_report" }) Assert.That(s[key], Is.EqualTo("SKIPPED"), key);
+            foreach (var key in new[] { "session", "events", "remote_config", "cloud_save", "progress", "bug_report", "crash_report" }) Assert.That(s[key], Is.EqualTo("SKIPPED"), key);
             Assert.That(server.Count("POST", "/v1/sessions"), Is.EqualTo(0));
         }
     }

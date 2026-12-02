@@ -19,6 +19,8 @@ namespace Krtuworks.Unity
         public bool LinkReminder = true;
         /// <summary>Shows the two saves when the platform's cloud holds a copy that differs from the server's (default true).</summary>
         public bool PlatformSaveConflicts = true;
+        /// <summary>After the game closed unexpectedly in front of the player, asks what they were doing (default true).</summary>
+        public bool AskAfterCrash = true;
         /// <summary>How the player signs in; by default from the platform: consoles a code, iOS and Android the system sheet, WebGL none, the rest the system browser.</summary>
         public UiSignInMode? SignInMode;
         /// <summary>Draws the controller hints row ("A Select  B Back"); by default on consoles only.</summary>
@@ -55,7 +57,7 @@ namespace Krtuworks.Unity
             // A console has no browser to open.
             Action<string>? open = console ? (Action<string>?)null : Application.OpenURL;
             var mode = o.SignInMode ?? ModeFor(Application.platform);
-            var host = new KrtuworksUiHost(texts, o.ControllerHints ?? console, open, o.StyleSheets, o.SortingOrder);
+            var host = new KrtuworksUiHost(texts, o.ControllerHints ?? console, open, o.StyleSheets, o.SortingOrder, console);
             var created = new KrtuworksUi(client, host, new KrtuworksUiOptions
             {
                 Texts = texts,
@@ -63,6 +65,7 @@ namespace Krtuworks.Unity
                 Guests = o.Guests,
                 LinkReminder = o.LinkReminder,
                 PlatformSaveConflicts = o.PlatformSaveConflicts,
+                AskAfterCrash = o.AskAfterCrash,
                 Mode = mode,
                 OpenUrl = open,
                 Authenticate = mode == UiSignInMode.App ? MobileSignIn.AuthenticateAsync : null,

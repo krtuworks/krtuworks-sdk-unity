@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
@@ -28,6 +29,8 @@ namespace Krtuworks.Unity
         float nextReachabilityCheck;
         bool shutDown;
         float quitAsked = -1;
+        bool paused;
+        bool focused = true;
 
         static KrtuworksRunner? instance;
 
@@ -67,6 +70,27 @@ namespace Krtuworks.Unity
             }
         }
 
+        /// <summary>A picture asked for by a crash report, taken on the main thread at the end of a frame.</summary>
+        sealed class Shot
+        {
+            internal int Edge;
+            internal int Quality;
+            internal readonly TaskCompletionSource<byte[]?> Done = new TaskCompletionSource<byte[]?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        static readonly ConcurrentQueue<Shot> Shots = new ConcurrentQueue<Shot>();
+
+        /// <summary>
+        /// The frame being shown as a JPEG of at most `edge` pixels on its longest side (the engine's capture is scaled down on the GPU).
+        /// May be asked from any thread; it is taken on the main thread, so it waits for the main thread's next frame.
+        /// </summary>
+        internal static Task<byte[]?> CaptureScaled(int edge, int quality)
+        {
+            var shot = new Shot { Edge = edge, Quality = quality };
+            Shots.Enqueue(shot);
+            return shot.Done.Task;
+        }
+
         internal static KrtuworksRunner Create()
         {
             if (instance != null) return instance;
@@ -81,24 +105,40 @@ namespace Krtuworks.Unity
             reachability = Application.internetReachability;
             Application.wantsToQuit += WantsToQuit;
             Application.deepLinkActivated += MobileSignIn.DeepLink;
+            Application.lowMemory += OnLowMemory;
         }
 
         void OnDestroy()
         {
             Application.wantsToQuit -= WantsToQuit;
             Application.deepLinkActivated -= MobileSignIn.DeepLink;
+            Application.lowMemory -= OnLowMemory;
+            KrtuworksCrashHooks.Uninstall();
         }
 
-        void OnApplicationPause(bool paused)
+        void OnLowMemory() => client?.NoteLowMemory();
+
+        void OnApplicationPause(bool isPaused)
         {
-            client?.SetForeground(!paused);
-            if (!paused) MobileSignIn.Resumed();
+            paused = isPaused;
+            client?.SetForeground(!isPaused);
+            client?.SetInFront(focused && !paused);
+            if (!isPaused) MobileSignIn.Resumed();
+        }
+
+        /// <summary>A window that lost focus may stop its loop: that is no hang.</summary>
+        void OnApplicationFocus(bool hasFocus)
+        {
+            focused = hasFocus;
+            client?.SetInFront(focused && !paused);
         }
 
         void Update()
         {
             FinishDueWaits();
+            while (Shots.TryDequeue(out var shot)) StartCoroutine(TakeShot(shot));
             if (client == null) return;
+            client.StampMainLoop();
             if (quitAsked >= 0 && (shutDown || Time.realtimeSinceStartup - quitAsked > QuitWaitSeconds))
             {
                 quitAsked = -1;
@@ -142,6 +182,50 @@ namespace Krtuworks.Unity
             finally
             {
                 if (frame != null) Destroy(frame);
+            }
+        }
+
+        static IEnumerator TakeShot(Shot shot)
+        {
+            yield return new WaitForEndOfFrame();
+            byte[]? picture = null;
+            Exception? failure = null;
+            try { picture = Render(shot.Edge, shot.Quality); }
+            catch (Exception e) { failure = e; }
+            if (failure != null) shot.Done.TrySetException(failure);
+            else shot.Done.TrySetResult(picture);
+        }
+
+        /// <summary>The shown frame, scaled down on the GPU so that its longest side is at most `edge`; null where nothing is drawn (batch mode).</summary>
+        static byte[]? Render(int edge, int quality)
+        {
+            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null) return null;
+            Texture2D? shot = null;
+            Texture2D? small = null;
+            RenderTexture? target = null;
+            var previous = RenderTexture.active;
+            try
+            {
+                shot = ScreenCapture.CaptureScreenshotAsTexture();
+                var longest = Math.Max(shot.width, shot.height);
+                if (longest <= edge) return shot.EncodeToJPG(quality);
+                var scale = (double)edge / longest;
+                var w = Math.Max(1, (int)Math.Round(shot.width * scale));
+                var h = Math.Max(1, (int)Math.Round(shot.height * scale));
+                target = RenderTexture.GetTemporary(w, h, 0);
+                Graphics.Blit(shot, target);
+                RenderTexture.active = target;
+                small = new Texture2D(w, h, TextureFormat.RGB24, false);
+                small.ReadPixels(new Rect(0, 0, w, h), 0, 0);
+                small.Apply(false);
+                return small.EncodeToJPG(quality);
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                if (target != null) RenderTexture.ReleaseTemporary(target);
+                if (shot != null) Destroy(shot);
+                if (small != null) Destroy(small);
             }
         }
 

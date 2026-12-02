@@ -81,6 +81,7 @@ namespace Krtuworks
     public sealed class SendResult
     {
         public ProgressFlushResult Progress = new ProgressFlushResult();
+        public CrashFlushResult Crashes = new CrashFlushResult();
         public BugFlushResult Bugs = new BugFlushResult();
         public FlushResult Events = new FlushResult();
     }
@@ -135,6 +136,7 @@ namespace Krtuworks
         readonly ProgressionTracker levels;
         readonly PositionSampler positions;
         readonly BugReports bugs;
+        readonly CrashReports crashes;
         readonly PresenceKeeper presence;
         readonly EntitlementKeeper licences;
         readonly Stopwatch uptime = Stopwatch.StartNew();
@@ -169,6 +171,12 @@ namespace Krtuworks
         /// <see cref="MyBugReportsAsync"/>): the game may tell the player "fixed in <c>FixedIn</c>".
         /// </summary>
         public event Action<BugReportView>? BugFixed;
+        /// <summary>
+        /// One of the player's crash issues was fixed since the app last looked (at a player's arrival, and on
+        /// <see cref="MyCrashesAsync"/>): the game may tell the player "fixed in <c>FixedIn</c>". Told once; with no listener
+        /// the fix waits for the next look.
+        /// </summary>
+        public event Action<CrashIssueView>? CrashFixed;
         /// <summary>
         /// The session proved a Steam account this player does not mirror with, for a reason the player should
         /// hear (told at a player's arrival; <see cref="PlatformLink"/> says the same at any time):
@@ -223,6 +231,16 @@ namespace Krtuworks
                 listeners(report);
                 return true;
             });
+            crashes = new CrashReports(options, store, api, () => Subject() ?? EventQueue.Anon, () => Volatile.Read(ref identity.Generation), Subject, () => sessions.Session?.Id,
+                () => config.ModuleOn("crashReports") && config.SwitchForBuild()?.Mode != "ALL",
+                () => !optedOut && config.SwitchForBuild()?.Mode != "TELEMETRY",
+                config.CrashSettings, LevelLabel, issue =>
+                {
+                    var listeners = CrashFixed;
+                    if (listeners == null) return false;
+                    listeners(issue);
+                    return true;
+                });
             presence = new PresenceKeeper(options, platform as IPlatformPresence, api, store, () => config.ModuleOn("presence"), () => levels.InPlay?.Level, () => sessions.SessionActiveSeconds, line => bugs.Log(line));
             sessions.OnHeartbeat = () => presence.ReapplyAuto(false);
             licences = new EntitlementKeeper(options, platform as IPlatformOwnership, api, store, Subject);
@@ -244,6 +262,7 @@ namespace Krtuworks
             await krtu.presence.LoadAsync(krtu.sessionOwner);
             await krtu.licences.EnsureLoadedAsync();
             krtu.identity.Changed += krtu.OnIdentityChanged;
+            await krtu.crashes.StartAsync();
             krtu.lastFlushAt = krtu.lastConfigAt = krtu.uptime.ElapsedMilliseconds;
             if (krtu.options.FirstLaunchOnline && krtu.identity.Player == null && krtu.config.Value == null)
             {
@@ -267,6 +286,7 @@ namespace Krtuworks
                 catch (OperationCanceledException) { return; }
                 var now = uptime.ElapsedMilliseconds;
                 await Quietly(sessions.DueAsync());
+                await Quietly(crashes.TickAsync());
                 if (now >= flushSoonAt || now - lastFlushAt >= FlushMs) await Quietly(FlushAsync());
                 if (statMirror != null) await Quietly(statMirror.StoreAsync(false));
                 if (now - lastConfigAt >= ConfigMs)
@@ -381,6 +401,7 @@ namespace Krtuworks
                 events.ResetBackoff();
                 progress.ResetBackoff();
                 bugs.ResetBackoff();
+                crashes.ResetBackoff();
                 settling = After(settling);
             }
             try { IdentityChanged?.Invoke(change); }
@@ -396,6 +417,7 @@ namespace Krtuworks
             Interlocked.Increment(ref optOutTurn);
             optedOut = false;
             platformSynced = false;
+            crashes.ApplySettings();
         }
 
         /// <summary>The player's account is gone: what waited on this device for it can never be taken.</summary>
@@ -404,6 +426,7 @@ namespace Krtuworks
             await events.DropAsync(owner);
             await progress.DropAsync(owner);
             await bugs.DropAsync(owner);
+            await crashes.DropAsync(owner);
             await files.DropOwnerAsync(owner);
         }
 
@@ -431,6 +454,7 @@ namespace Krtuworks
             await events.MoveAsync(EventQueue.Anon, player.Subject);
             await progress.MoveAsync(EventQueue.Anon, player.Subject);
             await bugs.MoveAsync(EventQueue.Anon, player.Subject);
+            await crashes.MoveAsync(EventQueue.Anon, player.Subject);
             await Quietly(SettleMerges(player.Subject));
             await Quietly(ReadOptOut());
             await Quietly(licences.EnsureLoadedAsync());
@@ -440,6 +464,7 @@ namespace Krtuworks
             await Quietly(files.ResumeAsync());
             await Quietly(FlushAsync());
             if (config.ModuleOn("bugReports")) await Quietly(bugs.CheckFixedAsync());
+            if (config.ModuleOn("crashReports")) await Quietly(crashes.CheckFixedAsync());
             if (platform != null) await Quietly(SettlePlatformLink());
             await Quietly(presence.RefreshAsync());
         }
@@ -510,6 +535,7 @@ namespace Krtuworks
                 await events.MoveAsync(previous, subject);
                 await progress.MoveAsync(previous, subject);
                 await bugs.MoveAsync(previous, subject);
+                await crashes.MoveAsync(previous, subject);
                 await identity.ForgetWaitingOwnerAsync(previous);
                 var settled = new MergeSettlement { PreviousSubject = previous, WaitingSaves = await files.WaitingForAsync(previous) };
                 try { MergeSettled?.Invoke(settled); }
@@ -539,7 +565,9 @@ namespace Krtuworks
             if (!EventType.IsMatch(type)) throw new ArgumentException($"\"{type}\" is not an event type (a lowercase letter, then lowercase letters, digits and _; at most 64)");
             if (!TelemetryAllowed(Modules.Of(type))) return false;
             var json = DataOf(data);
-            bugs.NoteEvent(events.Add(type, json != null && json.Count > 0 ? json : null, position, sessions.Session?.Id, schemaVersion));
+            var made = events.Add(type, json != null && json.Count > 0 ? json : null, position, sessions.Session?.Id, schemaVersion);
+            bugs.NoteEvent(made);
+            crashes.NoteEvent(made);
             return true;
         }
 
@@ -616,6 +644,7 @@ namespace Krtuworks
         public bool Error(string message, string kind = "exception", string? fingerprint = null, bool handled = true)
         {
             bugs.Log($"error {message}");
+            crashes.Log($"error {message}");
             var place = levels.InPlay;
             var data = new JObject { ["kind"] = kind, ["message"] = message.Length > 500 ? message.Substring(0, 500) : message, ["handled"] = handled };
             if (fingerprint != null) data["fingerprint"] = fingerprint.Length > 100 ? fingerprint.Substring(0, 100) : fingerprint;
@@ -639,18 +668,77 @@ namespace Krtuworks
         public async Task<string> ReportBugAsync(BugReportInput input)
         {
             if (!config.ModuleOn("bugReports")) throw new KrtuworksException("module_disabled", "Bug reports are off in this app.", 403);
-            var place = levels.InPlay;
-            var level = place == null ? null : string.Join("/", new[] { place.World, place.Level, place.Part }.Where(x => !string.IsNullOrEmpty(x)));
-            var reportId = await bugs.ReportAsync(input, level);
+            var reportId = await bugs.ReportAsync(input, LevelLabel());
             ScheduleFlush();
             return reportId;
         }
 
-        /// <summary>A line for the bug reports' log (kept in memory, the last 32 KB; sent only inside a report the player makes).</summary>
-        public void Log(string message) => bugs.Log(message);
+        /// <summary>The level in play as a label (`world/level/part`), or null.</summary>
+        string? LevelLabel()
+        {
+            var place = levels.InPlay;
+            return place == null ? null : string.Join("/", new[] { place.World, place.Level, place.Part }.Where(x => !string.IsNullOrEmpty(x)));
+        }
+
+        /// <summary>A line for the log of the next bug or crash report (kept in memory, the last 32 KB; sent only inside a report, a crash's only with statistics on).</summary>
+        public void Log(string message)
+        {
+            bugs.Log(message);
+            crashes.Log(message);
+        }
 
         /// <summary>The player's bug reports in this app, newest first, with their status and the build a fix shipped in.</summary>
         public Task<List<BugReportView>> MyBugReportsAsync() => bugs.MineAsync();
+
+        // ── Crash reports ─────────────────────────────────────────────────────
+
+        /// <summary>
+        /// An exception the game caught but wants seen as a crash (<see cref="CrashReportInput.Handled"/> is true by default).
+        /// Exceptions the game does not catch are reported by the Unity layer itself (<see cref="KrtuworksOptions.CaptureCrashes"/>).
+        /// The crash (its type, message, stack, device, memory, build) always goes; the level, place, last events and log
+        /// lines, the picture and the frames only while the player's statistics are on. Kept on this device first and
+        /// sent when it can be; null when the crashReports module is off, the same crash came less than a minute ago,
+        /// or 50 wait. Returns the report's id on this device.
+        /// </summary>
+        public async Task<string?> ReportCrashAsync(Exception error, CrashReportInput? input = null)
+        {
+            var made = await crashes.CaptureAsync(CrashStacks.Describe(error), input ?? new CrashReportInput());
+            if (made != null) ScheduleFlush();
+            return made;
+        }
+
+        /// <summary>The crash issues the player ran into in this app, newest first, with the build a fix shipped in.</summary>
+        public Task<List<CrashIssueView>> MyCrashesAsync() => crashes.MineAsync();
+
+        /// <summary>
+        /// How the last launch ended when it ended without closing in front of the player (a crash, a kill, a native
+        /// crash with a dump): the game may ask "what happened?" or, on a crash loop, start in a safe mode. Null after a clean end.
+        /// It is a fact for the game; reports are made only where there is evidence (a dump, a low-memory warning).
+        /// </summary>
+        public CrashedLastTime? CrashedLastTime => crashes.CrashedLastTime;
+
+        /// <summary>The engine layer reports errors the game did not catch (<see cref="KrtuworksOptions.CaptureCrashes"/>).</summary>
+        internal bool CaptureCrashes => options.CaptureCrashes;
+
+        /// <summary>An error nobody caught, from the engine's handlers: one report, handled false. `pictures` is false where the process may be ending.</summary>
+        internal async Task<string?> CaptureUnhandledAsync(CrashThrown thrown, bool fatal, bool pictures)
+        {
+            var made = await crashes.CaptureAsync(thrown, new CrashReportInput { Handled = false }, fatal, "EXCEPTION", pictures);
+            if (made != null) ScheduleFlush();
+            return made;
+        }
+
+        /// <summary>The main loop is alive (the engine layer calls this every frame; the hang watch reads it from its own thread).</summary>
+        internal void StampMainLoop() => crashes.Stamp();
+
+        /// <summary>The app is in front of the player (focused and not paused) or not.</summary>
+        internal void SetInFront(bool inFront) => crashes.SetForeground(inFront);
+
+        /// <summary>The system warned that memory is low.</summary>
+        internal void NoteLowMemory() => crashes.NoteLowMemory();
+
+        /// <summary>The hang check at a given moment (the watch's own timer calls it with the clock).</summary>
+        internal Task CheckHangAsync(long nowMs) => crashes.CheckHangAsync(nowMs);
 
         /// <summary>
         /// Reports another player's profile picture: <paramref name="subject"/> is the id your app knows them
@@ -682,6 +770,7 @@ namespace Krtuworks
             // The choice is the player's who made it: one who signed in meanwhile keeps their own.
             if (OptOutKey == key) optedOut = optOut;
             await SaveOptOut(key, optOut, () => true);
+            crashes.ApplySettings();
         }
 
         /// <summary>Saves the choice in turn; <paramref name="still"/> is asked when its turn comes, so a save made stale meanwhile is skipped.</summary>
@@ -700,7 +789,14 @@ namespace Krtuworks
 
         string OptOutKey => $"krtu:{options.ClientId}:optout:{identity.Player?.Subject ?? EventQueue.Anon}";
 
+        /// <summary>The frame sequence follows the player's choice: it runs only while their statistics are on.</summary>
         async Task ReadOptOut()
+        {
+            try { await ReadOptOutOnce(); }
+            finally { crashes.ApplySettings(); }
+        }
+
+        async Task ReadOptOutOnce()
         {
             var key = OptOutKey;
             var turn = Interlocked.Increment(ref optOutTurn);
@@ -972,6 +1068,7 @@ namespace Krtuworks
         {
             await config.RefreshAsync();
             State = StateReady;
+            crashes.ApplySettings();
             await ApplySessionsSwitchAsync();
         }
 
@@ -1168,7 +1265,7 @@ namespace Krtuworks
 
         // ── Sending ───────────────────────────────────────────────────────────
 
-        /// <summary>Sends what waits: progress first (it must not wait behind telemetry), then bug reports, then events. One send at a time.</summary>
+        /// <summary>Sends what waits: progress first (it must not wait behind telemetry), then crash and bug reports, then events. One send at a time.</summary>
         public Task<SendResult> FlushAsync() => flushing.Run(FlushOnce);
 
         async Task<SendResult> FlushOnce()
@@ -1179,6 +1276,7 @@ namespace Krtuworks
             var result = new SendResult { Progress = await progress.FlushAsync() };
             await Quietly(MirrorStats(result.Progress.Values));
             var blocked = config.SwitchForBuild()?.Mode == "ALL";
+            result.Crashes = blocked ? new CrashFlushResult { StoppedBy = "switched_off" } : await crashes.FlushAsync();
             result.Bugs = blocked ? new BugFlushResult { StoppedBy = "switched_off" } : await bugs.FlushAsync();
             result.Events = blocked ? new FlushResult { StoppedBy = "switched_off" } : await events.FlushAsync(config.ModuleOn("errors"));
             return result;
@@ -1191,10 +1289,10 @@ namespace Krtuworks
         internal IPlatformServices? PlatformServices => platform;
 
         /// <summary>What waits on this device for the signed-in player (or the anonymous queue).</summary>
-        public async Task<(int Events, int Progress, int BugReports)> WaitingAsync()
+        public async Task<(int Events, int Progress, int BugReports, int CrashReports)> WaitingAsync()
         {
             var owner = identity.Player?.Subject ?? EventQueue.Anon;
-            return (await events.SizeAsync(owner), await progress.WaitingAsync(owner), await bugs.WaitingAsync());
+            return (await events.SizeAsync(owner), await progress.WaitingAsync(owner), await bugs.WaitingAsync(), await crashes.WaitingAsync());
         }
 
         /// <summary>The app went to the background or came back (Unity: OnApplicationPause / OnApplicationFocus).</summary>
@@ -1213,6 +1311,7 @@ namespace Krtuworks
             events.ResetBackoff();
             progress.ResetBackoff();
             bugs.ResetBackoff();
+            crashes.ResetBackoff();
             sessions.RetryOpenSoon();
             if (State != StateReady) _ = Quietly(RefreshConfigAsync());
             _ = Quietly(FlushAsync());
@@ -1226,6 +1325,7 @@ namespace Krtuworks
             await Quietly(files.FlushSettingsAsync());
             await events.PersistAsync();
             if (statMirror != null) await Quietly(statMirror.StoreAsync(true));
+            await Quietly(crashes.EndAsync());
             await sessions.EndAsync();
         }
     }

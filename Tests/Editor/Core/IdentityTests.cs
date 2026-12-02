@@ -14,7 +14,7 @@ namespace Krtuworks.Tests
 {
     public class IdentityTests
     {
-        const string Terms = "TERMS:v1 PRIVACY:v1";
+        const string Terms = "TERMS:v1 PRIVACY:v2";
 
         static (Identity identity, MemoryStore store, Clock clock) IdentityOn(FakeServer server, MemoryStore? store = null)
         {

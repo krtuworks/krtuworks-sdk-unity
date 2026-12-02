@@ -219,6 +219,87 @@
     border-color: var(--kw-accent);
 }
 
+.kw-root .kw-button:disabled {
+    opacity: 0.4;
+}
+
+.kw-area-box {
+    margin-bottom: 6px;
+}
+
+.kw-root .kw-area {
+    min-height: 112px;
+    margin: 0;
+    padding: 0;
+    background-color: var(--kw-raised);
+    border-width: 1px;
+    border-color: var(--kw-line);
+    border-radius: var(--kw-radius-sm);
+    color: var(--kw-text);
+    font-size: 15px;
+}
+
+.kw-root .kw-area:focus {
+    border-color: var(--kw-accent);
+}
+
+.kw-root .kw-area .unity-base-text-field__input {
+    min-height: 112px;
+    padding: 12px;
+    background-color: rgba(0, 0, 0, 0);
+    border-width: 0;
+    color: var(--kw-text);
+    white-space: normal;
+}
+
+.kw-root .kw-area-placeholder {
+    position: absolute;
+    left: 12px;
+    top: 12px;
+    right: 12px;
+    margin: 0;
+    padding: 0;
+    color: var(--kw-muted);
+    font-size: 15px;
+    white-space: normal;
+}
+
+.kw-root .kw-area-console {
+    margin: 0;
+    padding: 12px;
+    color: var(--kw-muted);
+    font-size: 15px;
+    white-space: normal;
+    -unity-text-align: middle-center;
+}
+
+.kw-root .kw-note {
+    margin: 0 0 16px 0;
+    padding: 0;
+    color: var(--kw-muted);
+    font-size: 12.5px;
+    white-space: normal;
+}
+
+.kw-buttons {
+    flex-direction: row;
+}
+
+.kw-root .kw-buttons .kw-button {
+    flex-grow: 1;
+    flex-basis: 0;
+    margin: 0 8px 0 0;
+}
+
+.kw-root .kw-buttons .kw-button:last-child {
+    margin-right: 0;
+}
+
+.kw-root .kw-toast--brief {
+    width: auto;
+    max-width: 300px;
+}
+
 .kw-saves {
     flex-direction: row;
     margin-bottom: 14px;

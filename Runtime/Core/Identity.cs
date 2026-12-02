@@ -110,7 +110,7 @@ namespace Krtuworks.Internal
         internal const string DeviceKeyGrant = "urn:krtuworks:params:oauth:grant-type:device-key";
         internal const string SteamTicketGrant = "urn:krtuworks:params:oauth:grant-type:steam-ticket";
         internal const string DeviceCodeGrant = "urn:ietf:params:oauth:grant-type:device_code";
-        internal const string CurrentTerms = "TERMS:v1 PRIVACY:v1";
+        internal const string CurrentTerms = "TERMS:v1 PRIVACY:v2";
         const long RefreshEarlyMs = 60_000;
         const long PendingTtlMs = 10 * 60_000;
 

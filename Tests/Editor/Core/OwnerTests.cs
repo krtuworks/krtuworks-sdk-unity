@@ -70,7 +70,7 @@ namespace Krtuworks.Tests
             var clock = new Clock();
             var kept = store ?? secrets;
             var identity = new Identity(opts, kept, secrets, transport, clock, null);
-            await identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v1", false);
+            await identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
             var api = new Api(opts, identity, transport, clock);
             string? Subject() => identity.Player?.Subject;
             return new Rig

@@ -81,9 +81,9 @@ namespace Krtuworks
             ("cloud_save", "Wrote a save and read it back"),
             ("progress", "Sent a progress operation"),
             ("bug_report", "Sent a test bug report"),
-            ("sentry", "A test error reached Sentry"),
+            ("crash_report", "Sent a test crash report"),
         };
-        static readonly string[] Run = { "sign_in", "session", "events", "remote_config", "cloud_save", "progress", "bug_report" };
+        static readonly string[] Run = { "sign_in", "session", "events", "remote_config", "cloud_save", "progress", "bug_report", "crash_report" };
 
         static ValidationCheck Check(string key, string status, string? detail = null) =>
             new ValidationCheck { Key = key, Title = Titles.First(t => t.Key == key).Title, Status = status, Detail = detail };
@@ -128,15 +128,18 @@ namespace Krtuworks
         /// with what still waits at the end: the game's own SDK on the same store may have sent the validator's
         /// item first, so "left this device unrefused" counts as sent.
         /// </summary>
-        static async Task<(SendResult Sent, (int Events, int Progress, int BugReports) Left)> SendAll(KrtuworksClient krtu)
+        static async Task<(SendResult Sent, (int Events, int Progress, int BugReports, int CrashReports) Left)> SendAll(KrtuworksClient krtu)
         {
             var total = new SendResult();
-            var left = (Events: 0, Progress: 0, BugReports: 0);
+            var left = (Events: 0, Progress: 0, BugReports: 0, CrashReports: 0);
             for (var round = 0; round < Sends; round += 1)
             {
                 var r = await krtu.FlushAsync();
                 total.Progress.Applied += r.Progress.Applied;
                 total.Progress.StoppedBy = r.Progress.StoppedBy;
+                total.Crashes.Sent += r.Crashes.Sent;
+                total.Crashes.Dropped.AddRange(r.Crashes.Dropped);
+                total.Crashes.StoppedBy = r.Crashes.StoppedBy;
                 total.Bugs.Sent += r.Bugs.Sent;
                 total.Bugs.Dropped.AddRange(r.Bugs.Dropped);
                 total.Bugs.StoppedBy = r.Bugs.StoppedBy;
@@ -144,8 +147,8 @@ namespace Krtuworks
                 total.Events.Rejected.AddRange(r.Events.Rejected);
                 total.Events.StoppedBy = r.Events.StoppedBy;
                 left = await krtu.WaitingAsync();
-                if (left.Events == 0 && left.Progress == 0 && left.BugReports == 0) break;
-                if (r.Progress.StoppedBy != null || r.Bugs.StoppedBy != null || r.Events.StoppedBy != null) break;
+                if (left.Events == 0 && left.Progress == 0 && left.BugReports == 0 && left.CrashReports == 0) break;
+                if (r.Progress.StoppedBy != null || r.Crashes.StoppedBy != null || r.Bugs.StoppedBy != null || r.Events.StoppedBy != null) break;
             }
             return (total, left);
         }
@@ -174,7 +177,6 @@ namespace Krtuworks
             results["build"] = Check("build", buildOk ? "PASSED" : "FAILED", buildOk ? null : "Build is the app version, like 1.4.2 or 1.4.2+381 (letters, digits, . _ + -, at most 64)");
             var platform = PlatformProblems(options.Platform, options.PlatformServices != null);
             results["platform"] = Check("platform", platform.Count > 0 ? "FAILED" : "PASSED", platform.Count > 0 ? string.Join("; ", platform) : null);
-            results["sentry"] = Check("sentry", "SKIPPED", "Sentry is not set up yet.");
             if (config.Count > 0 || !buildOk)
             {
                 foreach (var key in Run) results[key] = Check(key, "SKIPPED", "Fix the config and the build first.");
@@ -293,6 +295,17 @@ namespace Krtuworks
                     if (dropped != null) return Check("bug_report", "FAILED", dropped.Code);
                     var not = SentOrWhy(all.Bugs.Sent, left.BugReports, all.Bugs.StoppedBy);
                     return not == null ? null : Check("bug_report", "FAILED", not);
+                });
+                await Step("crash_report", async () =>
+                {
+                    if (!On("crashReports")) return Check("crash_report", "SKIPPED", "The crashReports module is off in TEST.");
+                    var reportId = await k.ReportCrashAsync(new InvalidOperationException("A test crash from the Krtuworks validator"), new CrashReportInput { Handled = true });
+                    if (reportId == null) return Check("crash_report", "FAILED", "The crash was not kept on this device.");
+                    var (all, left) = await SendAll(k);
+                    var dropped = all.Crashes.Dropped.FirstOrDefault(d => d.ReportId == reportId && d.Part == "report");
+                    if (dropped != null) return Check("crash_report", "FAILED", dropped.Code);
+                    var not = SentOrWhy(all.Crashes.Sent, left.CrashReports, all.Crashes.StoppedBy);
+                    return not == null ? null : Check("crash_report", "FAILED", not);
                 });
                 await Step("remote_config", async () =>
                 {

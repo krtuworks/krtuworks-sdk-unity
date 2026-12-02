@@ -25,7 +25,7 @@ namespace Krtuworks
         public SaveSummary? Summary;
     }
 
-    public enum UiScreenKind { Age, Terms, Underage, Conflict, Error, Waiting, Device }
+    public enum UiScreenKind { Age, Terms, Underage, Conflict, Error, Waiting, Device, Crash }
 
     /// <summary>The screens the ready-made components draw; a game that draws its own gets the same models.</summary>
     public abstract class UiScreen
@@ -132,7 +132,16 @@ namespace Krtuworks
         public DeviceScreen AsExpired() => new DeviceScreen { Code = Code, Uri = Uri, UriComplete = UriComplete, Qr = Qr, ExpiresAtMs = ExpiresAtMs, Expired = true };
     }
 
-    public enum UiAnswerKind { Birth, Accept, SignIn, Offline, Keep, Retry, Continue, Reopen, Cancel, NewCode, Closed }
+    /// <summary>"What happened?" after the game closed unexpectedly; <see cref="Problem"/> is why the last answer did not go.</summary>
+    public sealed class CrashScreen : UiScreen
+    {
+        public override UiScreenKind Kind => UiScreenKind.Crash;
+        public string? Problem;
+        /// <summary>What the player had written, when the form comes back after a refusal.</summary>
+        public string Text = "";
+    }
+
+    public enum UiAnswerKind { Birth, Accept, SignIn, Offline, Keep, Retry, Continue, Reopen, Cancel, NewCode, Send, Closed }
 
     public sealed class UiAnswer
     {
@@ -143,8 +152,10 @@ namespace Krtuworks
         public bool Accepted { get; }
         /// <summary>The card kept, 0 or 1.</summary>
         public int Card { get; }
+        /// <summary>What the player wrote (<see cref="UiAnswerKind.Send"/>).</summary>
+        public string Text { get; }
 
-        UiAnswer(UiAnswerKind kind, int year = 0, int month = 0, int day = 0, bool accepted = false, int card = 0)
+        UiAnswer(UiAnswerKind kind, int year = 0, int month = 0, int day = 0, bool accepted = false, int card = 0, string text = "")
         {
             Kind = kind;
             Year = year;
@@ -152,10 +163,12 @@ namespace Krtuworks
             Day = day;
             Accepted = accepted;
             Card = card;
+            Text = text;
         }
 
         public static UiAnswer Birth(int year, int month, int day, bool accepted) => new UiAnswer(UiAnswerKind.Birth, year, month, day, accepted);
         public static UiAnswer Keep(int card) => new UiAnswer(UiAnswerKind.Keep, card: card);
+        public static UiAnswer Send(string text) => new UiAnswer(UiAnswerKind.Send, text: text);
         public static readonly UiAnswer Accept = new UiAnswer(UiAnswerKind.Accept);
         public static readonly UiAnswer SignIn = new UiAnswer(UiAnswerKind.SignIn);
         public static readonly UiAnswer Offline = new UiAnswer(UiAnswerKind.Offline);
@@ -241,6 +254,29 @@ namespace Krtuworks
         /// <summary>The "link a Krtuworks ID" prompt in a corner; it never stops the game.</summary>
         IUiReminder Remind();
     }
+
+    public enum UiCrashAnswer { Later, Tell }
+
+    /// <summary>The "The game closed unexpectedly" prompt in a corner.</summary>
+    public interface IUiCrashPrompt
+    {
+        Task<UiCrashAnswer> Answer { get; }
+        void Close();
+    }
+
+    /// <summary>
+    /// What a host adds to ask "What happened?" after a crash; a host that does not implement it means no question. The
+    /// <see cref="CrashScreen"/> itself goes through <see cref="IUiHost.Show"/>.
+    /// </summary>
+    public interface IUiCrashHost
+    {
+        /// <summary>The prompt in a corner; it never stops the game.</summary>
+        IUiCrashPrompt AskCrash();
+        /// <summary>A short line that goes by itself ("Sent. Thanks.").</summary>
+        void Notice(string text);
+    }
+
+    public enum UiCrashResult { Sent, Skipped, Cancelled }
 
     public enum UiSignInMode
     {

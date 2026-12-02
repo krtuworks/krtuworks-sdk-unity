@@ -11,7 +11,7 @@ namespace Krtuworks.Tests
     /// <summary>DLC ownership: the offline rule (the server's answer of this launch, then Steam's own answer, then the last server answer kept).</summary>
     public class EntitlementTests
     {
-        const string Terms = "TERMS:v1 PRIVACY:v1";
+        const string Terms = "TERMS:v1 PRIVACY:v2";
 
         /// <summary>A Steam client: a ticket for the session, and its own ownership answers by AppID (absent: it cannot tell).</summary>
         sealed class FakeSteamOwnership : IPlatformServices, IPlatformOwnership

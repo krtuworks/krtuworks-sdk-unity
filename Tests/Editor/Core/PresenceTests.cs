@@ -13,7 +13,7 @@ namespace Krtuworks.Tests
 {
     public class PresenceTests
     {
-        const string Terms = "TERMS:v1 PRIVACY:v1";
+        const string Terms = "TERMS:v1 PRIVACY:v2";
 
         sealed class PlainPlatform : IPlatformServices
         {

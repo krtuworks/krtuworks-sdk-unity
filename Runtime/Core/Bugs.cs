@@ -3,6 +3,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Krtuworks.Internal;
@@ -25,6 +26,8 @@ namespace Krtuworks
         public EventPosition? Position;
         /// <summary>The frame rate now; the last one the performance family told when not given.</summary>
         public double? Fps;
+        /// <summary>The session that ended in a crash this answers "What happened?" about (<c>CrashedLastTime.SessionId</c>): the crash's issue lists the report.</summary>
+        public string? CrashSessionId;
     }
 
     /// <summary>A report as its player sees it: never the notes, the assignee or the labels.</summary>
@@ -182,6 +185,8 @@ namespace Krtuworks.Internal
             var p = input.Position;
             if (p != null && (string.IsNullOrEmpty(p.Area) || p.Area.Length > 100 || double.IsNaN(p.X) || double.IsInfinity(p.X) || double.IsNaN(p.Y) || double.IsInfinity(p.Y)))
                 throw Refused("position is {area, x, y, z?}");
+            if (input.CrashSessionId != null && !Regex.IsMatch(input.CrashSessionId, "^ses_[0-9a-z]{20}$"))
+                throw Refused("crashSessionId is a session id (ses_…)");
             var body = new JObject
             {
                 ["reportId"] = reportId,
@@ -215,6 +220,7 @@ namespace Krtuworks.Internal
                 log = cut < 0 ? "" : log.Substring(cut + 1);
             }
             if (log.Length > 0) body["log"] = log;
+            if (input.CrashSessionId != null) body["crashSessionId"] = input.CrashSessionId;
             return body;
         }
 

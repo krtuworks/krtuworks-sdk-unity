@@ -17,7 +17,7 @@ namespace Krtuworks.Tests
     /// <summary>The remote config, the loopback receiver, the secret files, the mirror, sessions, the settings pace, the clocks and the screens' small decisions.</summary>
     public class LifecycleTests
     {
-        const string Terms = "TERMS:v1 PRIVACY:v1";
+        const string Terms = "TERMS:v1 PRIVACY:v2";
         const string A = "pw_guest_aaaaaaaaaaaa";
         const string B = "pw_other_bbbbbbbbbbbb";
         const string ConfigPath = "/v1/apps/buried/config";

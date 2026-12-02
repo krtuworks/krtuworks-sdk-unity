@@ -22,6 +22,8 @@ namespace Krtuworks
         public bool LinkReminder = true;
         /// <summary>Shows the two saves when the platform's cloud holds a copy that differs from the server's (default true).</summary>
         public bool PlatformSaveConflicts = true;
+        /// <summary>After the game closed unexpectedly in front of the player, asks what they were doing (default true).</summary>
+        public bool AskAfterCrash = true;
         /// <summary>How the player signs in on this platform.</summary>
         public UiSignInMode Mode = UiSignInMode.Browser;
         /// <summary>Opens an address in the system browser; null where there is none (consoles). Needed for <see cref="UiSignInMode.Browser"/>.</summary>
@@ -46,6 +48,9 @@ namespace Krtuworks
     public sealed class KrtuworksUi : IDisposable
     {
         const string UnderageKey = "krtu:ui:underageUntil";
+        /// <summary>The crashed launch the question was last asked about: once per crash.</summary>
+        const string CrashAskedKey = "krtu:ui:crashAsked";
+        const int CrashText = 4000;
         static readonly TimeSpan ReminderShows = TimeSpan.FromSeconds(20);
 
         readonly KrtuworksClient client;
@@ -58,6 +63,7 @@ namespace Krtuworks
         readonly object platformGate = new object();
         Task platformQueue = Task.CompletedTask;
         bool reminding;
+        bool askingCrash;
 
         public KrtuworksUi(KrtuworksClient client, IUiHost host, KrtuworksUiOptions? options = null)
         {
@@ -97,6 +103,13 @@ namespace Krtuworks
         /// screen. Never throws: without an online player the result says so and the game keeps going offline.
         /// </summary>
         public async Task<UiResult> EnsurePlayerAsync()
+        {
+            var result = await EnsureAsync();
+            if (result.Outcome == UiOutcome.SignedIn) _ = Background(AskAfterCrashAsync, "ui_crash_question");
+            return result;
+        }
+
+        async Task<UiResult> EnsureAsync()
         {
             if (client.Player != null) return UiResult.SignedIn(client.Player);
             // An app that needs the server on the very first launch: the player connects first, or the game stays out.
@@ -486,6 +499,78 @@ namespace Krtuworks
                 shown.Cancel();
                 prompt.Close();
                 reminding = false;
+            }
+        }
+
+        // ── After a crash ────────────────────────────────────────────────────
+
+        /// <summary>
+        /// After a launch that ended in front of its player: asks in a corner what they were doing and sends the answer as a CRASH
+        /// bug report, which the crash's issue lists. Once per crash; not in a crash loop, not for another player than the one who
+        /// was playing, not while bug reports are off, and only with a host that can draw the corner.
+        /// </summary>
+        public async Task<UiCrashResult> AskAfterCrashAsync()
+        {
+            var last = client.CrashedLastTime;
+            var player = client.Player;
+            if (!options.AskAfterCrash || !(host is IUiCrashHost crashHost) || last == null || last.CrashLoop || player == null) return UiCrashResult.Skipped;
+            if (last.Subject != null && last.Subject != player.Subject) return UiCrashResult.Skipped;
+            if (client.ModuleStates().TryGetValue("bugReports", out var on) && !on) return UiCrashResult.Skipped;
+            if (askingCrash || Json.Read<string>(await memory.GetAsync(CrashAskedKey)) == last.At) return UiCrashResult.Skipped;
+            askingCrash = true;
+            try
+            {
+                await Json.Put(memory, CrashAskedKey, last.At);
+                // The question is about this player's crash: whoever plays when the corner or the form is answered,
+                // the words are this player's, never shown to or sent for another.
+                var owner = player.Subject;
+                if (!await TellsAsync(crashHost)) return UiCrashResult.Cancelled;
+                string? problem = null;
+                var written = "";
+                for (;;)
+                {
+                    if (client.Player?.Subject != owner) return UiCrashResult.Cancelled;
+                    var answer = await Once(new CrashScreen { Problem = problem, Text = written });
+                    if (answer.Kind != UiAnswerKind.Send || client.Player?.Subject != owner) return UiCrashResult.Cancelled;
+                    var text = answer.Text.Trim();
+                    if (text.Length > CrashText) text = text.Substring(0, CrashText);
+                    if (text.Length == 0) continue;
+                    written = answer.Text;
+                    try
+                    {
+                        await client.ReportBugAsync(new BugReportInput { Category = "CRASH", Description = text, CrashSessionId = last.SessionId });
+                        crashHost.Notice(Texts.Get("crash.sent"));
+                        return UiCrashResult.Sent;
+                    }
+                    catch (Exception err)
+                    {
+                        var code = (err as KrtuworksException)?.Code ?? "";
+                        if (code == "module_disabled") return UiCrashResult.Cancelled;
+                        problem = Texts.Get(code == "too_many_reports" ? "crash.waiting" : "error.generic");
+                    }
+                }
+            }
+            finally
+            {
+                askingCrash = false;
+            }
+        }
+
+        /// <summary>The corner for 20 seconds; Tell them opens the form, Not now or the time running out lets it go.</summary>
+        async Task<bool> TellsAsync(IUiCrashHost crashHost)
+        {
+            var prompt = crashHost.AskCrash();
+            using var shown = new CancellationTokenSource();
+            try
+            {
+                var answer = prompt.Answer;
+                var first = await Task.WhenAny(answer, delay(ReminderShows, shown.Token));
+                return first == answer && await answer == UiCrashAnswer.Tell;
+            }
+            finally
+            {
+                shown.Cancel();
+                prompt.Close();
             }
         }
 

@@ -11,7 +11,7 @@ namespace Krtuworks.Tests
 {
     public class PositionTests
     {
-        const string Terms = "TERMS:v1 PRIVACY:v1";
+        const string Terms = "TERMS:v1 PRIVACY:v2";
 
         [Test]
         public void ASamplerTellsOneSamplePerIntervalWithTheSecondsSinceTheOneBefore_ControlReportsInsideTheIntervalTellNothing()

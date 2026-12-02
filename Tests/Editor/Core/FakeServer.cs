@@ -215,7 +215,7 @@ namespace Krtuworks.Tests
                         if (!known.Contains(thumbprint))
                         {
                             if (call.Field("birth_date") == null) return OAuthError("invalid_birth_date", "Enter a valid date of birth.");
-                            if (call.Field("accepted_terms") != "TERMS:v1 PRIVACY:v1") return OAuthError("terms_required", "Accept the current terms: TERMS:v2 PRIVACY:v1.");
+                            if (call.Field("accepted_terms") != "TERMS:v1 PRIVACY:v2") return OAuthError("terms_required", "Accept the current terms: TERMS:v2 PRIVACY:v1.");
                             known.Add(thumbprint);
                         }
                     }

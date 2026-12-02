@@ -1,6 +1,6 @@
 # Krtuworks SDK for Unity
 
-`com.krtuworks.sdk` connects a Unity game or app (Unity 2022.3 LTS or later, Unity 6 included) to Krtuworks: Krtuworks ID sign-in (guest, desktop browser, phone, console code, Steam), sessions, events and dashboards, stats, achievements and leaderboards, cloud saves, remote config and A/B tests, bug reports and the release report.
+`com.krtuworks.sdk` connects a Unity game or app (Unity 2022.3 LTS or later, Unity 6 included) to Krtuworks: Krtuworks ID sign-in (guest, desktop browser, phone, console code, Steam), sessions, events and dashboards, stats, achievements and leaderboards, cloud saves, remote config and A/B tests, bug reports, crash reports (uncaught exceptions, hangs, native crashes with their dumps on Windows) and the release report.
 
 Install it in Package Manager with **Add package from git URL**:
 

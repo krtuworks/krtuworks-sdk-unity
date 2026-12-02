@@ -22,6 +22,11 @@ namespace Krtuworks.Unity
         public int? PositionSampleSeconds;
         /// <summary>The app's krtuworks-config.json; by default the TextAsset <c>Resources/krtuworks-config</c>.</summary>
         public string? ConfigJson;
+        /// <summary>
+        /// Reports the errors the game does not catch (the log's exceptions, unhandled and unobserved exceptions) as crash reports.
+        /// Default true; <c>Client.ReportCrashAsync</c> works either way.
+        /// </summary>
+        public bool CaptureCrashes = true;
     }
 
     /// <summary>
@@ -66,6 +71,7 @@ namespace Krtuworks.Unity
         static void ResetForNewSession()
         {
             var old = Client;
+            KrtuworksCrashHooks.Uninstall();
             starting = null;
             Client = null;
             if (old != null) _ = ShutDownQuietly(old);
@@ -107,8 +113,19 @@ namespace Krtuworks.Unity
                 Sessions = options.Sessions,
                 PositionSampleSeconds = options.PositionSampleSeconds,
                 Delay = KrtuworksRunner.Delay,
+                CaptureCrashes = options.CaptureCrashes,
+                // WebGL has no threads: nothing could report a stopped main loop.
+                HangWatch = !Web,
+                CrashCapture = new UnityCrashCapture(),
+                CrashDumps = NativeDumps(),
             };
         }
+
+        /// <summary>Unity's Windows player leaves a folder with a minidump per native crash in the temp folder; nothing else does.</summary>
+        static ICrashDumpSource? NativeDumps() =>
+            Application.platform == RuntimePlatform.WindowsPlayer
+                ? new CrashFolderSource(Path.Combine(Path.GetTempPath(), Application.companyName, Application.productName, "Crashes"))
+                : null;
 
         static async Task<KrtuworksClient> Start(KrtuworksUnityOptions options)
         {
@@ -117,6 +134,7 @@ namespace Krtuworks.Unity
             var runner = KrtuworksRunner.Create();
             var client = await KrtuworksClient.InitializeAsync(OptionsFor(options, config, options.Environment ?? (Debug.isDebugBuild ? "TEST" : "LIVE")));
             runner.Attach(client);
+            if (client.CaptureCrashes) KrtuworksCrashHooks.Install(client);
             Client = client;
             var launchedBy = Application.absoluteURL;
             if (!string.IsNullOrEmpty(launchedBy) && launchedBy.StartsWith(client.AppScheme + ":", StringComparison.Ordinal)) _ = FinishFromLaunch(client, launchedBy);
