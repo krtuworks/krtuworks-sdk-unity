@@ -4,6 +4,11 @@ All notable changes to `com.krtuworks.sdk`. Versions follow semantic versioning;
 
 ## Unreleased
 
+## 1.1.1 - 2026-12-04
+
+### Fixed
+- 1.1.0 did not compile in Unity: `KrtuworksRunner` named `GraphicsDeviceType` without its namespace (`UnityEngine.Rendering`). Projects on 1.1.0 should move to this version.
+
 ## 1.1.0 - 2026-12-02
 
 ### Added

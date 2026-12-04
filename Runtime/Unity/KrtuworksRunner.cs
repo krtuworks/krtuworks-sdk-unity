@@ -199,7 +199,7 @@ namespace Krtuworks.Unity
         /// <summary>The shown frame, scaled down on the GPU so that its longest side is at most `edge`; null where nothing is drawn (batch mode).</summary>
         static byte[]? Render(int edge, int quality)
         {
-            if (SystemInfo.graphicsDeviceType == GraphicsDeviceType.Null) return null;
+            if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null) return null;
             Texture2D? shot = null;
             Texture2D? small = null;
             RenderTexture? target = null;
