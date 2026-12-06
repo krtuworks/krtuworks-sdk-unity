@@ -9,22 +9,30 @@ namespace Krtuworks.Steamworks
     /// Steam for the Krtuworks SDK (Steamworks.NET): the web API ticket for the `krtuworks-id` identity
     /// (the Steam guest and every session's licence check), the achievements, the stats, the Steam Cloud
     /// files of the mirrored slots (<c>krtuworks-&lt;slot&gt;.bin</c>; Auto-Cloud must leave them alone) and the local player's own row
-    /// of a Steam leaderboard (read only: the server writes the Steam boards) and Steam rich presence.
+    /// of a Steam leaderboard (read only: the server writes the Steam boards), Steam rich presence and the overlay's answers to
+    /// real-money purchases (heard from the moment this object exists, so an early answer is kept).
     /// The decisions live in <see cref="SteamAchievementSync"/>; this class is Steamworks.NET behind
-    /// <see cref="ISteamBackend"/> plus the ticket callback.
+    /// <see cref="ISteamBackend"/> plus the ticket and purchase callbacks.
     /// The game initializes Steam and pumps <c>SteamAPI.RunCallbacks()</c> every frame (Steamworks.NET's
     /// SteamManager does both); its Steam stats are loaded before achievements are read.
     /// <code>await KrtuworksUnity.InitializeAsync(new KrtuworksUnityOptions { PlatformServices = new SteamworksPlatformServices() });</code>
     /// </summary>
-    public sealed class SteamworksPlatformServices : IPlatformServices, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel
+    public sealed class SteamworksPlatformServices : IPlatformServices, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel, IPlatformPurchases
     {
         readonly SteamAchievementSync sync = new SteamAchievementSync(new SteamworksBackend());
         readonly Callback<GetTicketForWebApiResponse_t> ticketAnswers;
+        readonly Callback<MicroTxnAuthorizationResponse_t> purchaseAnswers;
 
         public SteamworksPlatformServices()
         {
             ticketAnswers = Callback<GetTicketForWebApiResponse_t>.Create(OnTicket);
+            purchaseAnswers = Callback<MicroTxnAuthorizationResponse_t>.Create(answer =>
+                sync.OnMicroTxnAuthorization(answer.m_unAppID, answer.m_ulOrderID, answer.m_bAuthorized != 0));
         }
+
+        public bool CanSell => sync.CanSell;
+
+        public Task<bool?> WaitAuthorizationAsync(string orderId, int waitMs, System.Threading.CancellationToken stop) => sync.WaitAuthorizationAsync(orderId, waitMs, stop);
 
         public Task<string?> GetWebApiTicketAsync() => sync.GetWebApiTicketAsync();
 
@@ -67,7 +75,7 @@ namespace Krtuworks.Steamworks
         /// <summary>How long a Steam call result is waited for.</summary>
         const int CallResultWaitMs = 10000;
 
-        sealed class SteamworksBackend : ISteamBackend
+        sealed class SteamworksBackend : ISteamBackend, ISteamAppId
         {
             public bool IsSteamRunning() => SteamAPI.IsSteamRunning();
 
@@ -118,6 +126,8 @@ namespace Krtuworks.Steamworks
             public bool SetRichPresence(string key, string value) => SteamFriends.SetRichPresence(key, value);
 
             public void ClearRichPresence() => SteamFriends.ClearRichPresence();
+
+            public uint GetAppId() => SteamUtils.GetAppID().m_AppId;
 
             public async Task<ulong?> FindLeaderboardAsync(string name)
             {

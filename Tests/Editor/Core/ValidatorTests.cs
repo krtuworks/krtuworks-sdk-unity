@@ -171,7 +171,8 @@ namespace Krtuworks.Tests
             Assert.That(server.Calls.First(c => c.Method == "PUT").Header("if-none-match"), Is.EqualTo("*"), "an empty slot is written as new");
             Assert.That(d.Ops.Select(o => ((string?)o["type"], (string?)o["key"])), Is.EqualTo(new[] { ("unlock", "first_win") }));
             Assert.That((string?)d.Reports.Single()["category"], Is.EqualTo("OTHER"));
-            Assert.That(((string?)d.Crashes.Single()["exceptionType"], (bool?)d.Crashes.Single()["handled"]), Is.EqualTo(("System.InvalidOperationException", true)));
+            Assert.That((string?)d.Crashes.Single()["exceptionType"], Is.EqualTo("System.InvalidOperationException"));
+            Assert.That((bool?)d.Crashes.Single()["handled"], Is.EqualTo(true));
             var reads = server.Calls.Where(c => c.Path == "/v1/apps/buried/config").ToList();
             Assert.That(reads.Count, Is.GreaterThanOrEqualTo(2));
             Assert.That(reads.All(r => r.Query.TryGetValue("build", out var b) && b == "1.0.0"), Is.True, "the config read names the build in its query");

@@ -1,1 +1,11 @@
 @import url("unity-theme://default");
+
+/* A dropdown's list opens on the panel itself, outside the screens' root: its text is sized here. */
+.unity-base-dropdown__label,
+.unity-base-dropdown__item {
+    font-size: 17.5px;
+}
+
+.unity-base-dropdown__item {
+    min-height: 40px;
+}

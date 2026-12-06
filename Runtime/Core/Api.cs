@@ -24,6 +24,11 @@ namespace Krtuworks.Internal
         /// call starts. The call goes only with that player's token; with any other it is not sent.
         /// </summary>
         internal string? Owner;
+        /// <summary>
+        /// The sign-in the call belongs to (<see cref="Identity.Generation"/> when a longer flow began): checked before anything is
+        /// sent and when the answer comes, so a flow never goes on with a later sign-in of the same player.
+        /// </summary>
+        internal int? ExpectGeneration;
     }
 
     /// <summary>The player's calls to the server (`/v1`, Bearer + X-Krtu-Build). Same rules as krtuworks-sdk-js/src/api.ts.</summary>
@@ -73,7 +78,8 @@ namespace Krtuworks.Internal
         /// </summary>
         internal async Task<Answer> PlayerAsync(string path, PlayerCall call)
         {
-            var generation = identity.Generation;
+            var generation = call.ExpectGeneration ?? identity.Generation;
+            if (identity.Generation != generation) throw new KrtuworksException("context_changed", "The player changed while the call ran; it was dropped.") { AuthLayer = true };
             var owner = call.Owner ?? identity.Player?.Subject ?? throw new KrtuworksException("signed_out", "No player is signed in.");
             var answer = await Attempt(path, call, false, owner);
             await ReportAccountEndAsync(answer, owner);
@@ -119,7 +125,8 @@ namespace Krtuworks.Internal
                 err.AuthLayer = true;
                 throw;
             }
-            if (credentials.Subject != owner) throw new KrtuworksException("context_changed", "The player changed while the call ran; it was dropped.") { AuthLayer = true };
+            if (credentials.Subject != owner || (call.ExpectGeneration != null && identity.Generation != call.ExpectGeneration))
+                throw new KrtuworksException("context_changed", "The player changed while the call ran; it was dropped.") { AuthLayer = true };
             var request = new HttpCall { Method = call.Method, Url = Url(path, call.Query), Body = call.Body };
             request.Headers["authorization"] = $"Bearer {credentials.Token}";
             request.Headers["x-krtu-build"] = opts.Build;

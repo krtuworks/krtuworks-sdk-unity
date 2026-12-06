@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -97,13 +98,32 @@ namespace Krtuworks
     }
 
     /// <summary>
+    /// The game's own AppID (<c>SteamUtils.GetAppID()</c>), for a backend that can tell it. Without it (or with 0) the AppID is
+    /// unknown: real-money purchases are not offered (a purchase answer cannot be told from another app's).
+    /// </summary>
+    public interface ISteamAppId
+    {
+        uint GetAppId();
+    }
+
+    /// <summary>
     /// The Steam half of <see cref="IPlatformServices"/>, <see cref="IPlatformStats"/>, <see cref="IPlatformCloud"/>,
     /// <see cref="IPlatformLeaderboards"/>, <see cref="IPlatformPresence"/> and <see cref="IPlatformOwnership"/> over an <see cref="ISteamBackend"/>: the web API
     /// ticket for the `krtuworks-id` identity (the Steam guest and every session's licence check), the achievements, the stats,
-    /// the Steam Cloud files, the player's own row of a Steam leaderboard (read only), Steam rich presence and the Steam client's own ownership answer for a DLC.
+    /// the Steam Cloud files, the player's own row of a Steam leaderboard (read only), Steam rich presence, the Steam client's own ownership answer for a DLC
+    /// and the overlay's answers to real-money purchases (<see cref="IPlatformPurchases"/>).
     /// </summary>
-    public sealed class SteamAchievementSync : IPlatformServices, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel
+    public sealed class SteamAchievementSync : IPlatformServices, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel, IPlatformPurchases
     {
+        /// <summary>A purchase answer is kept this long, and this many at most (the oldest goes first).</summary>
+        internal const long AuthorizationKeptMs = 15 * 60 * 1000;
+        internal const int AuthorizationsKept = 16;
+        /// <summary>The time the answers are kept by (ms, never set back); the tests move it.</summary>
+        internal Func<long> NowMs = () => System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency;
+        readonly Dictionary<ulong, (bool Authorized, long At, long Seq)> authorizations = new Dictionary<ulong, (bool Authorized, long At, long Seq)>();
+        long authorizationSeq;
+        readonly Dictionary<ulong, TaskCompletionSource<bool>> awaited = new Dictionary<ulong, TaskCompletionSource<bool>>();
+
         const string TicketIdentity = "krtuworks-id";
 
         /// <summary>How long a ticket's answer is waited for.</summary>
@@ -233,6 +253,59 @@ namespace Krtuworks
 
         public bool? OwnsProduct(string platformProductId) =>
             steam.IsSteamRunning() && uint.TryParse(platformProductId, out var appId) ? steam.IsSubscribedApp(appId) : (bool?)null;
+
+        /// <summary>
+        /// The overlay's answer to a purchase (<c>MicroTxnAuthorizationResponse_t</c>): kept for <see cref="AuthorizationKeptMs"/> and handed to
+        /// whoever waits for that order, now or later. An answer for another AppID is dropped.
+        /// </summary>
+        public void OnMicroTxnAuthorization(uint appId, ulong orderId, bool authorized)
+        {
+            if (appId == 0 || appId != OwnAppId()) return;
+            TaskCompletionSource<bool>? waiter;
+            lock (authorizations)
+            {
+                Prune();
+                authorizations[orderId] = (authorized, NowMs(), ++authorizationSeq);
+                while (authorizations.Count > AuthorizationsKept) authorizations.Remove(authorizations.OrderBy(a => a.Value.Seq).First().Key);
+                awaited.TryGetValue(orderId, out waiter);
+            }
+            waiter?.TrySetResult(authorized);
+        }
+
+        uint OwnAppId() => steam is ISteamAppId known ? known.GetAppId() : 0;
+
+        /// <summary>The backend names the game's AppID, so the overlay's answers can be told apart.</summary>
+        public bool CanSell => OwnAppId() != 0;
+
+        void Prune()
+        {
+            var now = NowMs();
+            foreach (var old in authorizations.Where(a => now - a.Value.At > AuthorizationKeptMs).Select(a => a.Key).ToList()) authorizations.Remove(old);
+        }
+
+        public async Task<bool?> WaitAuthorizationAsync(string orderId, int waitMs, System.Threading.CancellationToken stop)
+        {
+            if (!ulong.TryParse(orderId, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var order)) return null;
+            var answer = new TaskCompletionSource<bool>();
+            lock (authorizations)
+            {
+                Prune();
+                if (authorizations.TryGetValue(order, out var kept)) return kept.Authorized;
+                awaited[order] = answer;
+            }
+            try
+            {
+                var first = await Task.WhenAny(answer.Task, Task.Delay(waitMs, stop));
+                return first == answer.Task ? answer.Task.Result : (bool?)null;
+            }
+            finally
+            {
+                lock (authorizations)
+                {
+                    if (awaited.TryGetValue(order, out var mine) && mine == answer) awaited.Remove(order);
+                }
+            }
+        }
 
         public bool SetRichPresence(string key, string value) => steam.IsSteamRunning() && steam.SetRichPresence(key, value);
 

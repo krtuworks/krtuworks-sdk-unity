@@ -38,10 +38,14 @@ namespace Krtuworks.Tests
                 "UnityEngine.Debug.LogError", "Game.Player.Dig", "Game.World/<Tick>d__3.MoveNext", "UnityEngine.SetupCoroutine.InvokeMoveNext", "Native.Bar", "Dig.Run",
             }));
             Assert.That(frames.Select(f => f.InApp), Is.EqualTo(new bool?[] { false, true, true, false, true, true }));
-            Assert.That((frames[1].File, frames[1].Line), Is.EqualTo(("Assets/Scripts/Player.cs", 42)));
-            Assert.That((frames[2].File, frames[2].Line), Is.EqualTo(("Assets/Scripts/World.cs", 10)));
-            Assert.That((frames[0].File, frames[0].Line), Is.EqualTo(((string?)null, (int?)null)));
-            Assert.That((frames[4].File, frames[4].Line), Is.EqualTo(((string?)null, (int?)null)), "an unknown file is no file");
+            Assert.That(frames[1].File, Is.EqualTo("Assets/Scripts/Player.cs"));
+            Assert.That(frames[1].Line, Is.EqualTo(42));
+            Assert.That(frames[2].File, Is.EqualTo("Assets/Scripts/World.cs"));
+            Assert.That(frames[2].Line, Is.EqualTo(10));
+            Assert.That(frames[0].File, Is.Null);
+            Assert.That(frames[0].Line, Is.Null);
+            Assert.That(frames[4].File, Is.Null, "an unknown file is no file");
+            Assert.That(frames[4].Line, Is.Null);
             Assert.That(CrashStacks.Parse(null), Is.Empty);
         }
 
@@ -59,10 +63,14 @@ namespace Krtuworks.Tests
             var frames = CrashStacks.Parse(stack);
             Assert.That(frames.Select(f => f.Function), Is.EqualTo(new[] { "Game.Player.Dig", "Game.Player.Update", "X.Y.Z", "System.Threading.Tasks.Task.Run", "Game.Program.Main" }));
             Assert.That(frames.Select(f => f.InApp), Is.EqualTo(new bool?[] { true, true, true, false, true }));
-            Assert.That((frames[0].File, frames[0].Line), Is.EqualTo(("/build/Assets/Scripts/Player.cs", 42)));
-            Assert.That((frames[1].File, frames[1].Line), Is.EqualTo(((string?)null, (int?)null)));
-            Assert.That((frames[2].File, frames[2].Line), Is.EqualTo(((string?)null, (int?)null)));
-            Assert.That((frames[4].File, frames[4].Line), Is.EqualTo((@"C:\src\Program.cs", 7)));
+            Assert.That(frames[0].File, Is.EqualTo("/build/Assets/Scripts/Player.cs"));
+            Assert.That(frames[0].Line, Is.EqualTo(42));
+            Assert.That(frames[1].File, Is.Null);
+            Assert.That(frames[1].Line, Is.Null);
+            Assert.That(frames[2].File, Is.Null);
+            Assert.That(frames[2].Line, Is.Null);
+            Assert.That(frames[4].File, Is.EqualTo(@"C:\src\Program.cs"));
+            Assert.That(frames[4].Line, Is.EqualTo(7));
             // the same method reads the same in either format: grouping does not depend on who printed the stack
             Assert.That(CrashStacks.Parse("Game.Player:Dig (int) (at Assets/Scripts/Player.cs:42)")[0].Function, Is.EqualTo(frames[0].Function));
         }
@@ -514,7 +522,10 @@ namespace Krtuworks.Tests
                 Assert.That(last.CrashLoop, Is.False);
                 await krtu.FlushAsync();
                 var oom = kept.Values.Single().Body;
-                Assert.That(((string?)oom["kind"], (bool?)oom["fatal"], (bool?)oom["handled"], (bool?)oom["memory"]!["lowMemory"]), Is.EqualTo(("OOM", true, false, true)));
+                Assert.That((string?)oom["kind"], Is.EqualTo("OOM"));
+                Assert.That((bool?)oom["fatal"], Is.EqualTo(true));
+                Assert.That((bool?)oom["handled"], Is.EqualTo(false));
+                Assert.That((bool?)oom["memory"]!["lowMemory"], Is.EqualTo(true));
                 Assert.That(kept.Count, Is.EqualTo(1), "the one gone in the background is no crash");
                 Assert.That(await store.KeysAsync(Key("launch:old")), Is.Empty, "judged once");
             }
@@ -648,7 +659,10 @@ namespace Krtuworks.Tests
                 Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(2), "a minute later it is reported again");
                 await krtu.FlushAsync();
                 var hang = kept.Values.Select(k => k.Body).First();
-                Assert.That(((string?)hang["kind"], (string?)hang["exceptionType"], (bool?)hang["handled"], (bool?)hang["fatal"]), Is.EqualTo(("HANG", "Hang", true, false)));
+                Assert.That((string?)hang["kind"], Is.EqualTo("HANG"));
+                Assert.That((string?)hang["exceptionType"], Is.EqualTo("Hang"));
+                Assert.That((bool?)hang["handled"], Is.EqualTo(true));
+                Assert.That((bool?)hang["fatal"], Is.EqualTo(false));
                 Assert.That((string)hang["message"]!, Does.StartWith("The main loop stopped for 10"));
                 Assert.That(capture.Shots, Is.EqualTo(0), "the loop that would take the picture is the one that stopped");
             }
@@ -708,7 +722,9 @@ namespace Krtuworks.Tests
                 Assert.That(last.ReportId, Is.Not.Null, "the launch that died is told with its native report");
                 await krtu.FlushAsync();
                 var report = kept.Values.Single();
-                Assert.That(((string?)report.Body["kind"], (bool?)report.Body["fatal"], (bool?)report.Body["handled"]), Is.EqualTo(("NATIVE", true, false)));
+                Assert.That((string?)report.Body["kind"], Is.EqualTo("NATIVE"));
+                Assert.That((bool?)report.Body["fatal"], Is.EqualTo(true));
+                Assert.That((bool?)report.Body["handled"], Is.EqualTo(false));
                 Assert.That(((string?)report.Body["build"], (string?)report.Body["sessionId"]), Is.EqualTo(("0.9.0", "ses_deadaaaaaaaaaaaaaaa")), "the dead launch's own build and session");
                 Assert.That(report.Body.ContainsKey("frames"), Is.False, "the server groups it once it has read the dump");
                 Assert.That(Math.Abs(DateTimeOffset.Parse((string)report.Body["occurredAt"]!).ToUnixTimeSeconds() - now.AddSeconds(-95).ToUnixTimeSeconds()), Is.LessThanOrEqualTo(1));
@@ -815,7 +831,8 @@ namespace Krtuworks.Tests
                 var found = await source.FindAsync();
                 Assert.That(found.Select(f => f.Id), Is.EqualTo(new[] { older.Name, newer.Name, empty.Name }), "by the dump's time; a folder without one by its own");
                 var byId = found.ToDictionary(f => f.Id);
-                Assert.That((byId[older.Name].Bytes, byId[older.Name].Head), Is.EqualTo((32L, Encoding.ASCII.GetBytes("MDMP"))));
+                Assert.That(byId[older.Name].Bytes, Is.EqualTo(32L));
+                Assert.That(byId[older.Name].Head, Is.EqualTo(Encoding.ASCII.GetBytes("MDMP")));
                 Assert.That(byId[empty.Name].Bytes, Is.EqualTo(0));
                 Assert.That(byId[empty.Name].Head, Is.Empty);
                 Assert.That((await source.ReadAsync(newer.Name))!.Length, Is.EqualTo(64));

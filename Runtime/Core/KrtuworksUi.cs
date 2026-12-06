@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Krtuworks.Internal;
@@ -474,6 +475,32 @@ namespace Krtuworks
             if (client.Player?.Subject != owner) return;
             var keep = answer.Kind == UiAnswerKind.Keep && answer.Card == 1 ? conflict.Platform : conflict.Server;
             await client.ResolveFileAsync(conflict.Slot, keep.Id, conflict.Server.Id);
+        }
+
+        // ── Announcements ────────────────────────────────────────────────────
+
+        /// <summary>
+        /// The launch window, at the main menu of a cold launch or at a natural pause: nothing when there is no page (gate screens,
+        /// offline, the module off, a launch read slower than 3 seconds, every page already offered in this launch) or the host
+        /// draws none. Resolves with the action of the button the player pressed (an https address is already open in the browser;
+        /// a deep link is the game's to follow), or null.
+        /// </summary>
+        public async Task<AnnouncementAction?> ShowAnnouncementsAsync()
+        {
+            if (!(host is IUiAnnouncementHost drawing)) return null;
+            AnnouncementPopup popup;
+            try { popup = await client.Announcements.GetPopupAsync(); }
+            catch (KrtuworksException) { return null; }
+            if (popup.Pages.Count == 0 || client.Player == null) return null;
+            return await drawing.ShowAnnouncementsAsync(client.Announcements.OpenWindow(popup.Pages, false));
+        }
+
+        /// <summary>The "Announcements" section from the game's menu (offline: the kept copy, marked as possibly out of date).</summary>
+        public async Task<AnnouncementAction?> ShowAnnouncementInboxAsync()
+        {
+            if (!(host is IUiAnnouncementHost drawing) || client.Player == null) return null;
+            var inbox = await client.Announcements.GetInboxAsync();
+            return await drawing.ShowAnnouncementInboxAsync(client.Announcements.OpenInbox(inbox.Items.Cast<AnnouncementItem>().ToList(), inbox.Stale), inbox.Stale);
         }
 
         // ── The link reminder ────────────────────────────────────────────────

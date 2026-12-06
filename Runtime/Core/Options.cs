@@ -101,6 +101,13 @@ namespace Krtuworks
         /// counts frames instead: WebGL has no threads, so a timer would never fire there.
         /// </summary>
         public Func<TimeSpan, System.Threading.CancellationToken, System.Threading.Tasks.Task>? Delay;
+        /// <summary>The device's wall clock in Unix ms (the tests move it with their own Delay).</summary>
+        internal Func<long>? WallClockMs;
+        /// <summary>
+        /// How long a slot fill left without a terminal answer (the app was closed before the server answered) may still be sent again on
+        /// a later start, in milliseconds. Default 600000 (10 minutes); an older one is dropped and the inventory read again.
+        /// </summary>
+        public long? PendingFillMaxAgeMs;
         /// <summary>
         /// Whether the engine layer reports errors the game did not catch (Unity: the log's exceptions, the AppDomain's unhandled
         /// exceptions, unobserved task exceptions). Default true. <see cref="KrtuworksClient.ReportCrashAsync"/> works either way.
@@ -140,6 +147,22 @@ namespace Krtuworks
     public interface IPlatformTicketCancel
     {
         void CancelWebApiTicket(string ticket);
+    }
+
+    /// <summary>
+    /// The platform's answer to a real-money purchase (Steam: the overlay's <c>MicroTxnAuthorizationResponse_t</c>), for a platform
+    /// module that sells. The answer is heard from the start and kept for a while, so one that comes before the game asks is not lost.
+    /// </summary>
+    public interface IPlatformPurchases
+    {
+        /// <summary>False when the platform cannot sell here (Steam: the game's AppID is unknown); a purchase is then refused with `platform_not_supported`.</summary>
+        bool CanSell { get; }
+
+        /// <summary>
+        /// The player's answer for the platform order <paramref name="orderId"/>: true approved, false declined, null when none came
+        /// within <paramref name="waitMs"/> (or the wait was stopped).
+        /// </summary>
+        System.Threading.Tasks.Task<bool?> WaitAuthorizationAsync(string orderId, int waitMs, System.Threading.CancellationToken stop);
     }
 
     /// <summary>
@@ -252,6 +275,8 @@ namespace Krtuworks.Internal
         /// <summary>The app needs the server on the very first launch (`firstLaunch: "online"`).</summary>
         internal bool FirstLaunchOnline;
         internal Func<TimeSpan, System.Threading.CancellationToken, System.Threading.Tasks.Task> Delay = System.Threading.Tasks.Task.Delay;
+        internal Func<long> WallClockMs = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        internal long PendingFillMaxAgeMs = Economy.PendingFillMaxAgeMs;
         internal bool CaptureCrashes;
         internal bool HangWatch;
         internal ICrashCapture? CrashCapture;
@@ -294,6 +319,8 @@ namespace Krtuworks.Internal
                 PositionSampleSeconds = PositionSampler.Interval(o.PositionSampleSeconds),
                 FirstLaunchOnline = string.Equals(o.Config.FirstLaunch, "online", StringComparison.OrdinalIgnoreCase),
                 Delay = o.Delay ?? System.Threading.Tasks.Task.Delay,
+                WallClockMs = o.WallClockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
+                PendingFillMaxAgeMs = o.PendingFillMaxAgeMs ?? Economy.PendingFillMaxAgeMs,
                 CaptureCrashes = o.CaptureCrashes,
                 HangWatch = o.HangWatch,
                 CrashCapture = o.CrashCapture,

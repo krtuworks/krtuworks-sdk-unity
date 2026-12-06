@@ -37,7 +37,7 @@ namespace Krtuworks.Internal
         {
             "sessions", "progression", "combat", "economy", "items", "ui", "performance", "settings", "errors",
             "bugReports", "crashReports", "achievements", "stats", "leaderboards", "presence", "cloudSave", "remoteConfig", "abTests", "customEvents",
-            "positions",
+            "positions", "purchases", "announcements",
         };
 
         readonly Resolved opts;

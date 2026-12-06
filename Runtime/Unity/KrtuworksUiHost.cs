@@ -1,7 +1,10 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Threading;
 using System.Threading.Tasks;
+using UnityEngine;
 using UnityEngine.UIElements;
 
 namespace Krtuworks.Unity
@@ -11,7 +14,7 @@ namespace Krtuworks.Unity
     /// time, every control reachable with a gamepad, a keyboard or a pointer. Cancel / Escape / the gamepad's B gives the screen's
     /// back answer (Keep playing, Cancel, Play offline); screens with no back action ignore it.
     /// </summary>
-    public sealed class KrtuworksUiHost : IUiHost, IUiCrashHost
+    public sealed class KrtuworksUiHost : IUiHost, IUiCrashHost, IUiAnnouncementHost
     {
         readonly UiTexts texts;
         readonly bool hints;
@@ -19,13 +22,28 @@ namespace Krtuworks.Unity
         readonly IReadOnlyList<StyleSheet>? styles;
         readonly float sortingOrder;
         readonly bool platformKeyboard;
+        readonly float? scale;
+        readonly bool light;
+        readonly CultureInfo culture;
+        readonly Func<TimeSpan, CancellationToken, Task> delay;
+
+        /// <summary>How the announcements' pictures are loaded; the engine check swaps it for pictures made in code.</summary>
+        internal Func<string, Task<Texture2D?>> LoadPicture = KrtuworksAvatars.LoadAsync;
 
         /// <param name="hints">Draws the controller hints row ("A Select  B Back").</param>
         /// <param name="openUrl">Opens an address in the system browser (the age screen's links); null where there is none.</param>
         /// <param name="styles">The game's style sheets, added after the package's.</param>
         /// <param name="platformKeyboard">Text is typed on the platform's own keyboard, opened by the field (consoles).</param>
-        public KrtuworksUiHost(UiTexts texts, bool hints, Action<string>? openUrl, IReadOnlyList<StyleSheet>? styles, float sortingOrder, bool platformKeyboard = false)
+        /// <param name="scale">The game's own UI scale (1 = the 1280x800 design size), never taken below <see cref="UiScale.FloorScale"/>; null scales with the screen.</param>
+        /// <param name="light">The light theme (dark by default).</param>
+        /// <param name="locale">The language tag the announcements' dates are written in.</param>
+        public KrtuworksUiHost(UiTexts texts, bool hints, Action<string>? openUrl, IReadOnlyList<StyleSheet>? styles, float sortingOrder, bool platformKeyboard = false, float? scale = null, bool light = false, string? locale = null)
         {
+            this.scale = scale;
+            this.light = light;
+            delay = KrtuworksRunner.Delay;
+            try { culture = locale == null ? CultureInfo.InvariantCulture : CultureInfo.GetCultureInfo(locale); }
+            catch (CultureNotFoundException) { culture = CultureInfo.InvariantCulture; }
             this.platformKeyboard = platformKeyboard;
             this.texts = texts;
             this.hints = hints;
@@ -34,7 +52,13 @@ namespace Krtuworks.Unity
             this.sortingOrder = sortingOrder;
         }
 
-        VisualElement Root() => KrtuworksUiLayer.Root(sortingOrder, styles);
+        VisualElement Root() => KrtuworksUiLayer.Root(sortingOrder, styles, scale, light);
+
+        public Task<AnnouncementAction?> ShowAnnouncementsAsync(IAnnouncementScreen screen) => AnnouncementWindow.RunAsync(AnnouncementContext(), screen);
+
+        public Task<AnnouncementAction?> ShowAnnouncementInboxAsync(IAnnouncementScreen screen, bool stale) => AnnouncementInboxView.RunAsync(AnnouncementContext(), screen, stale);
+
+        AnnouncementContext AnnouncementContext() => new AnnouncementContext { Texts = texts, OpenUrl = openUrl, Delay = delay, Notice = Notice, Culture = culture, Layer = Root, LoadPicture = LoadPicture };
 
         public IUiDialog Show(UiScreen screen) => new Dialog(Root(), texts, hints, openUrl, platformKeyboard, screen);
 

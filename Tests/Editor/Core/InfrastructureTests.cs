@@ -1,4 +1,6 @@
 #nullable enable
+using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Krtuworks.Internal;
 using NUnit.Framework;
@@ -30,6 +32,56 @@ namespace Krtuworks.Tests
             Assert.That(await a, Is.EqualTo(9));
             Assert.That(runs, Is.EqualTo(3));
             Assert.That(await flight.Run(() => Task.FromResult(++runs)), Is.EqualTo(4), "after it ends the next caller starts again");
+        }
+
+        sealed class HeldHttp : IHttpTransport
+        {
+            internal readonly List<TaskCompletionSource<HttpAnswer>> Answers = new List<TaskCompletionSource<HttpAnswer>>();
+
+            public Task<HttpAnswer> SendAsync(HttpCall call)
+            {
+                var gate = new TaskCompletionSource<HttpAnswer>();
+                lock (Answers) Answers.Add(gate);
+                return gate.Task;
+            }
+        }
+
+        static HttpAnswer TimeAnswer(long offsetMs) => new HttpAnswer
+        {
+            Status = 200,
+            Headers = new Dictionary<string, string> { ["content-type"] = "application/json" },
+            Body = System.Text.Encoding.UTF8.GetBytes(new Newtonsoft.Json.Linq.JObject { ["serverTime"] = DateTimeOffset.UtcNow.AddMilliseconds(offsetMs).ToString("o") }.ToString()),
+        };
+
+        [Test]
+        public async Task AnAnswerToAnOlderRequestNeverTakesBackWhatANewerRequestTaught_ControlTheNewerOneAndOneWithoutASendTimeAreTaken()
+        {
+            var clock = new Clock();
+            string At(long ms) => DateTimeOffset.UtcNow.AddMilliseconds(ms).ToString("o");
+            clock.NoteServerTime(At(10_000), 100);
+            Assert.That(clock.ServerOffsetMs, Is.EqualTo(10_000).Within(100));
+            clock.NoteServerTime(At(2_000), 50);
+            Assert.That(clock.ServerOffsetMs, Is.EqualTo(10_000).Within(100), "sent before, answered after: dropped");
+            clock.NoteServerTime(At(20_000), 100);
+            Assert.That(clock.ServerOffsetMs, Is.EqualTo(20_000).Within(100));
+            clock.NoteServerTime(At(5_000));
+            Assert.That(clock.ServerOffsetMs, Is.EqualTo(5_000).Within(100));
+
+            // Through the transport: the request sent later is answered first, the earlier one answers last.
+            var http = new HeldHttp();
+            var wire = new Clock();
+            var first = Wire.Send(http, wire, new HttpCall { Url = "https://x.test/a" });
+            await Task.Delay(30);
+            var second = Wire.Send(http, wire, new HttpCall { Url = "https://x.test/b" });
+            http.Answers[1].SetResult(TimeAnswer(60_000));
+            await second;
+            http.Answers[0].SetResult(TimeAnswer(1_000));
+            await first;
+            Assert.That(wire.ServerOffsetMs, Is.EqualTo(60_000).Within(200), "the older request answered last did not move the offset");
+            var third = Wire.Send(http, wire, new HttpCall { Url = "https://x.test/c" });
+            http.Answers[2].SetResult(TimeAnswer(2_000));
+            await third;
+            Assert.That(wire.ServerOffsetMs, Is.EqualTo(2_000).Within(200));
         }
     }
 }

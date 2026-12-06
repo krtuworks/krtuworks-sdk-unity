@@ -84,6 +84,7 @@ namespace Krtuworks
         public CrashFlushResult Crashes = new CrashFlushResult();
         public BugFlushResult Bugs = new BugFlushResult();
         public FlushResult Events = new FlushResult();
+        public AnnouncementsFlushResult Announcements = new AnnouncementsFlushResult();
     }
 
     /// <summary>Why the SDK suggests a guest links a Krtuworks ID now: first_achievement, first_save or play_time.</summary>
@@ -142,6 +143,10 @@ namespace Krtuworks
         readonly Stopwatch uptime = Stopwatch.StartNew();
         readonly CancellationTokenSource stopping = new CancellationTokenSource();
         bool optedOut;
+        /// <summary>Whether this device knows the player's statistics choice (kept or read); unknown counts in no announcement statistics.</summary>
+        bool consentKnown;
+        /// <summary>The choice's version as last read from the server (announcement events carry it).</summary>
+        long? consentVersion;
         /// <summary>Bumped by each read, set and player change: a read that is overtaken leaves the choice alone.</summary>
         int optOutTurn;
         /// <summary>The choice's saves on this device, one after another: a later save is never overtaken by an earlier one.</summary>
@@ -245,6 +250,36 @@ namespace Krtuworks
             sessions.OnHeartbeat = () => presence.ReapplyAuto(false);
             licences = new EntitlementKeeper(options, platform as IPlatformOwnership, api, store, Subject);
             sessions.OnEntitlements = licences.FromSessionAsync;
+            Economy = new Economy(options, api, store, Subject, () => Volatile.Read(ref identity.Generation), SessionIdAsync, config.ModuleOn,
+                platform as IPlatformPurchases, stopping.Token);
+            Announcements = new Announcements(options, store, api, clock, Subject, sessions.Reference, GateClosed, () => config.ModuleOn("announcements"),
+                () => (consentKnown && !optedOut, consentKnown ? consentVersion : null), ScheduleFlush, line => bugs.Log(line));
+        }
+
+        /// <summary>
+        /// The app's announcements: the window's pages at a cold launch, the "Announcements" section, the unread badge and what
+        /// the player did with them (queued on the device, sent with the rest).
+        /// </summary>
+        public Announcements Announcements { get; }
+
+        /// <summary>A gate screen comes before any announcement: an update, maintenance, the build switched off, a first launch offline.</summary>
+        bool GateClosed()
+        {
+            var gate = GetGate();
+            return gate.UpdateRequired || gate.Maintenance || gate.SwitchedOff?.Mode == "ALL" || State == StateFirstLaunchOffline;
+        }
+
+        /// <summary>
+        /// The player's economy in this app: inventory, catalog, purchases, token fills and, on Steam, the real-money purchase
+        /// with the overlay's approval.
+        /// </summary>
+        public Economy Economy { get; }
+
+        /// <summary>The open session's id; with <paramref name="open"/>, a session is opened first when none is and sessions are wanted.</summary>
+        async Task<string?> SessionIdAsync(bool open)
+        {
+            if (open && sessions.Session == null && sessions.Wanted()) await sessions.OpenAsync();
+            return sessions.Session?.Id;
         }
 
         static async Task Quietly(Task work)
@@ -287,7 +322,7 @@ namespace Krtuworks
                 var now = uptime.ElapsedMilliseconds;
                 await Quietly(sessions.DueAsync());
                 await Quietly(crashes.TickAsync());
-                if (now >= flushSoonAt || now - lastFlushAt >= FlushMs) await Quietly(FlushAsync());
+                if (now >= flushSoonAt || now - lastFlushAt >= FlushMs || Announcements.Due) await Quietly(FlushAsync());
                 if (statMirror != null) await Quietly(statMirror.StoreAsync(false));
                 if (now - lastConfigAt >= ConfigMs)
                 {
@@ -387,6 +422,7 @@ namespace Krtuworks
                 sessionOwner = null;
                 presence.PlayerChanged(null);
                 ForgetPlayer();
+                Announcements.PlayerChanged();
             }
             else
             {
@@ -395,6 +431,7 @@ namespace Krtuworks
                 {
                     sessions.Close();
                     ForgetPlayer();
+                    Announcements.PlayerChanged();
                 }
                 sessionOwner = change.Player?.Subject;
                 presence.PlayerChanged(sessionOwner);
@@ -416,6 +453,8 @@ namespace Krtuworks
             experiments = new Dictionary<string, JToken?>();
             Interlocked.Increment(ref optOutTurn);
             optedOut = false;
+            consentKnown = false;
+            consentVersion = null;
             platformSynced = false;
             crashes.ApplySettings();
         }
@@ -428,6 +467,7 @@ namespace Krtuworks
             await bugs.DropAsync(owner);
             await crashes.DropAsync(owner);
             await files.DropOwnerAsync(owner);
+            await Announcements.DropAsync(owner);
         }
 
         async Task After(Task previous)
@@ -451,6 +491,8 @@ namespace Krtuworks
                 if ((await identity.MetaAsync()).GuestRequest != null) await Quietly(SignInAsGuestAsync());
                 return;
             }
+            // The launch's announcement read goes beside the rest of the start: nothing waits for it.
+            _ = Quietly(Announcements.ArriveAsync(player.Subject));
             await events.MoveAsync(EventQueue.Anon, player.Subject);
             await progress.MoveAsync(EventQueue.Anon, player.Subject);
             await bugs.MoveAsync(EventQueue.Anon, player.Subject);
@@ -461,6 +503,7 @@ namespace Krtuworks
             if (stopping.IsCancellationRequested) return;
             if (options.Sessions && config.ModuleOn("sessions")) await Quietly(sessions.OpenAsync());
             if (options.Game && options.Platform == "STEAM") await Quietly(licences.RefreshAsync());
+            Economy.StartRecovery();
             await Quietly(files.ResumeAsync());
             await Quietly(FlushAsync());
             if (config.ModuleOn("bugReports")) await Quietly(bugs.CheckFixedAsync());
@@ -536,6 +579,7 @@ namespace Krtuworks
                 await progress.MoveAsync(previous, subject);
                 await bugs.MoveAsync(previous, subject);
                 await crashes.MoveAsync(previous, subject);
+                await Announcements.MoveAsync(previous, subject);
                 await identity.ForgetWaitingOwnerAsync(previous);
                 var settled = new MergeSettlement { PreviousSubject = previous, WaitingSaves = await files.WaitingForAsync(previous) };
                 try { MergeSettled?.Invoke(settled); }
@@ -765,21 +809,30 @@ namespace Krtuworks
         public async Task SetTelemetryOptOutAsync(bool optOut)
         {
             var key = OptOutKey;
-            await api.PlayerAsync("/v1/me/telemetry-opt-out", new PlayerCall { Method = "PUT", Json = new JObject { ["optedOut"] = optOut } });
+            var answer = await api.PlayerAsync("/v1/me/telemetry-opt-out", new PlayerCall { Method = "PUT", Json = new JObject { ["optedOut"] = optOut } });
+            var version = answer.Json?["consentVersion"]?.Type == JTokenType.Integer ? (long?)answer.Json["consentVersion"] : null;
             Interlocked.Increment(ref optOutTurn);
             // The choice is the player's who made it: one who signed in meanwhile keeps their own.
-            if (OptOutKey == key) optedOut = optOut;
-            await SaveOptOut(key, optOut, () => true);
+            if (OptOutKey == key)
+            {
+                optedOut = optOut;
+                consentKnown = true;
+                consentVersion = version;
+            }
+            await SaveOptOut(key, optOut, version, () => true);
             crashes.ApplySettings();
         }
 
         /// <summary>Saves the choice in turn; <paramref name="still"/> is asked when its turn comes, so a save made stale meanwhile is skipped.</summary>
-        async Task SaveOptOut(string key, bool value, Func<bool> still)
+        async Task SaveOptOut(string key, bool value, long? version, Func<bool> still)
         {
             await optOutSaves.WaitAsync();
             try
             {
-                if (still()) await store.SetAsync(key, value ? "true" : "false");
+                if (!still()) return;
+                await store.SetAsync(key, value ? "true" : "false");
+                if (version.HasValue) await store.SetAsync($"{key}:version", version.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                else await store.DeleteAsync($"{key}:version");
             }
             finally
             {
@@ -803,15 +856,21 @@ namespace Krtuworks
             // Another player came in, the choice was set, or a newer read started while this one waited: it is not theirs.
             bool Current() => OptOutKey == key && Volatile.Read(ref optOutTurn) == turn;
             var kept = await store.GetAsync(key);
+            var keptVersion = await store.GetAsync($"{key}:version");
             if (!Current()) return;
-            // A player with nothing kept on this device is on until the server says otherwise.
+            // A player with nothing kept on this device is on until the server says otherwise (and counts in no announcement statistics).
             optedOut = kept == "true";
+            consentKnown = kept != null;
+            consentVersion = long.TryParse(keptVersion, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var v) ? v : (long?)null;
             if (identity.Player == null) return;
             var answer = await api.PlayerAsync("/v1/me/telemetry-opt-out", new PlayerCall());
             if (!Current()) return;
             var value = answer.Json?["optedOut"]?.Type == JTokenType.Boolean && (bool)answer.Json["optedOut"]!;
+            var version = answer.Json?["consentVersion"]?.Type == JTokenType.Integer ? (long?)answer.Json["consentVersion"] : null;
             optedOut = value;
-            await SaveOptOut(key, value, Current);
+            consentKnown = true;
+            consentVersion = version;
+            await SaveOptOut(key, value, version, Current);
         }
 
         // ── Progress ──────────────────────────────────────────────────────────
@@ -1068,6 +1127,7 @@ namespace Krtuworks
         {
             await config.RefreshAsync();
             State = StateReady;
+            Announcements.ConfigRead(config.ModuleOn("announcements"));
             crashes.ApplySettings();
             await ApplySessionsSwitchAsync();
         }
@@ -1279,6 +1339,7 @@ namespace Krtuworks
             result.Crashes = blocked ? new CrashFlushResult { StoppedBy = "switched_off" } : await crashes.FlushAsync();
             result.Bugs = blocked ? new BugFlushResult { StoppedBy = "switched_off" } : await bugs.FlushAsync();
             result.Events = blocked ? new FlushResult { StoppedBy = "switched_off" } : await events.FlushAsync(config.ModuleOn("errors"));
+            result.Announcements = blocked ? new AnnouncementsFlushResult { StoppedBy = "switched_off" } : await Announcements.FlushAsync();
             return result;
         }
 
@@ -1299,7 +1360,12 @@ namespace Krtuworks
         public void SetForeground(bool foreground)
         {
             sessions.SetForeground(foreground);
-            if (foreground) return;
+            if (foreground)
+            {
+                Announcements.Foreground();
+                if (Announcements.Due) _ = Quietly(FlushAsync());
+                return;
+            }
             _ = Quietly(events.PersistAsync());
             _ = Quietly(files.FlushSettingsAsync());
             if (statMirror != null) _ = Quietly(statMirror.StoreAsync(true));
@@ -1321,6 +1387,7 @@ namespace Krtuworks
         public async Task ShutdownAsync()
         {
             stopping.Cancel();
+            Announcements.Stop();
             levels.Finish("quit", null);
             await Quietly(files.FlushSettingsAsync());
             await events.PersistAsync();

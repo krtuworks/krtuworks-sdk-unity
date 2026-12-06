@@ -230,11 +230,25 @@ namespace Krtuworks.Internal
 
         internal long ServerNowMs => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + (long)(ServerOffsetMs ?? 0);
 
-        internal void NoteServerTime(string? value)
+        long offsetSentAt;
+
+        /// <summary>
+        /// Learns the offset from a server timestamp. <paramref name="sentAt"/> is <see cref="MonotonicMs"/> when the request was sent:
+        /// an answer to a request sent before the one the offset came from is older news (it was held on the way) and leaves it as it is.
+        /// </summary>
+        internal void NoteServerTime(string? value, long? sentAt = null)
         {
             if (string.IsNullOrEmpty(value)) return;
-            if (DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var at))
+            if (!DateTimeOffset.TryParse(value, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.AssumeUniversal, out var at)) return;
+            lock (this)
+            {
+                if (sentAt.HasValue)
+                {
+                    if (sentAt.Value < offsetSentAt) return;
+                    offsetSentAt = sentAt.Value;
+                }
                 ServerOffsetMs = at.ToUnixTimeMilliseconds() - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            }
         }
 
         internal static string IsoNow() => DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
@@ -254,12 +268,13 @@ namespace Krtuworks.Internal
     {
         internal static async Task<Answer> Send(IHttpTransport http, Clock clock, HttpCall call)
         {
+            var sentAt = clock.MonotonicMs;
             var raw = await http.SendAsync(call);
-            clock.NoteServerTime(raw.Header("date"));
+            clock.NoteServerTime(raw.Header("date"), sentAt);
             var type = raw.Header("content-type") ?? "";
             var json = type.Contains("json") ? Json.Parse(raw.Body) : null;
             var serverTime = json?["serverTime"]?.Type == JTokenType.String ? (string?)json["serverTime"] : null;
-            if (serverTime != null) clock.NoteServerTime(serverTime);
+            if (serverTime != null) clock.NoteServerTime(serverTime, sentAt);
             return new Answer { Status = raw.Status, Raw = raw, Json = json, ServerNowMs = clock.ServerNowMs };
         }
 

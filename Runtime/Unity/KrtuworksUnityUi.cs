@@ -31,7 +31,16 @@ namespace Krtuworks.Unity
         public Func<string, byte[], SaveSummary?>? DescribeSave;
         /// <summary>The ready-made screens' panel sorts above the game's own UI by this much.</summary>
         public float SortingOrder = 10000f;
+        /// <summary>
+        /// The game's own UI scale (1 = the size made for a 1280x800 screen); by default the screens grow with the screen. Never
+        /// taken below <see cref="UiScale.FloorScale"/> (about 0.97), so no text falls under the Steam Deck's minimum at 1280x800.
+        /// </summary>
+        public float? Scale;
+        /// <summary>Dark (default) or light.</summary>
+        public KrtuworksUiTheme Theme = KrtuworksUiTheme.Dark;
     }
+
+    public enum KrtuworksUiTheme { Dark, Light }
 
     public static partial class KrtuworksUnity
     {
@@ -57,11 +66,12 @@ namespace Krtuworks.Unity
             // A console has no browser to open.
             Action<string>? open = console ? (Action<string>?)null : Application.OpenURL;
             var mode = o.SignInMode ?? ModeFor(Application.platform);
-            var host = new KrtuworksUiHost(texts, o.ControllerHints ?? console, open, o.StyleSheets, o.SortingOrder, console);
+            var locale = o.Locale ?? Locale() ?? "en";
+            var host = new KrtuworksUiHost(texts, o.ControllerHints ?? console, open, o.StyleSheets, o.SortingOrder, console, o.Scale, o.Theme == KrtuworksUiTheme.Light, locale);
             var created = new KrtuworksUi(client, host, new KrtuworksUiOptions
             {
                 Texts = texts,
-                Locale = o.Locale ?? Locale() ?? "en",
+                Locale = locale,
                 Guests = o.Guests,
                 LinkReminder = o.LinkReminder,
                 PlatformSaveConflicts = o.PlatformSaveConflicts,

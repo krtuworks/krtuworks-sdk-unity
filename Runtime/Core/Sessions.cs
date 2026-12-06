@@ -60,7 +60,15 @@ namespace Krtuworks.Internal
         internal Action? OnHeartbeat;
         /// <summary>Told the licence list of a session answer (only an open that sent a platform proof gets one).</summary>
         internal Func<Newtonsoft.Json.Linq.JToken?, Task>? OnEntitlements;
-        readonly SingleFlight<SessionInfo?> opening = new SingleFlight<SessionInfo?>();
+        readonly SingleFlight<Flown> opening = new SingleFlight<Flown>();
+
+        /// <summary>What an open gave, and which player and <see cref="generation"/> it began for: a caller whose wish came after that has to open its own.</summary>
+        sealed class Flown
+        {
+            internal SessionInfo? Session;
+            internal int Generation;
+            internal string? Owner;
+        }
         /// <summary>Takes back a ticket that was got and never sent (set by the client).</summary>
         internal Action<string>? CancelTicket;
         /// <summary>Whether a session is wanted now (sessions on, the module on); a failed open is tried again only then.</summary>
@@ -95,6 +103,21 @@ namespace Krtuworks.Internal
 
         internal bool Foreground => activeSince.HasValue;
 
+        /// <summary>
+        /// This launch's session id as the server will know it, made now when no session has opened yet (the open then sends
+        /// the same id), so a read can name the session before it exists. Null while no session is wanted.
+        /// </summary>
+        internal string? Reference()
+        {
+            if (!Wanted() || subject() == null) return null;
+            if (clientSessionId == null)
+            {
+                clientSessionId = Ids.UuidV4();
+                sessionBaseMs = LaunchActiveMs;
+            }
+            return clientSessionId;
+        }
+
         long LaunchActiveMs => activeMs + (activeSince.HasValue ? clock.ElapsedMilliseconds - activeSince.Value : 0);
 
         /// <summary>Seconds in use in this launch (foreground only).</summary>
@@ -126,28 +149,42 @@ namespace Krtuworks.Internal
             var asked = subject();
             var session = Session;
             if (session != null) return session;
-            SessionInfo? result;
-            try { result = await opening.Run(OpenOnce); }
-            catch (Exception) when (asked != null && Overtaken(asked) && subject() == asked) { result = null; }
-            if (result == null && asked != null && subject() == asked && Overtaken(asked) && Wanted()) return await opening.Run(OpenOnce);
-            return result;
+            // The generation this caller's wish began in: an open that began before it (a close came between) cannot serve it.
+            var wish = generation;
+            for (var round = 0; round < 3; round++)
+            {
+                Flown flown;
+                try { flown = await opening.Run(OpenOnce); }
+                catch (Exception) when (asked != null && Overtaken(asked) && subject() == asked) { flown = new Flown { Generation = -1 }; }
+                if (flown.Session != null) return flown.Session;
+                // Another caller's follow-up may have opened it already (it finished before this one looked).
+                var opened = Session;
+                if (opened != null) return opened;
+                if (asked == null || subject() != asked || !Wanted()) return null;
+                if (flown.Owner == asked && flown.Generation >= wish) return null;
+            }
+            return null;
         }
 
         /// <summary>The open that ran last was for another player or began before a close: its answer is not for `asked`.</summary>
         bool Overtaken(string asked) => openedFor != asked || openedIn != generation;
 
         /// <summary>A failed open is tried again by the client's tick, with a growing wait (a server's own wait when it gave one).</summary>
-        async Task<SessionInfo?> OpenOnce()
+        async Task<Flown> OpenOnce()
         {
             try
             {
-                var opened = await DoOpen();
+                var running = DoOpen();
+                // Read before the first wait: a later open overwrites them.
+                var beganFor = openedFor;
+                var beganIn = openedIn;
+                var opened = await running;
                 if (opened != null)
                 {
                     openRetryAt = null;
                     openBackoffMs = 0;
                 }
-                return opened;
+                return new Flown { Session = opened, Generation = beganIn, Owner = beganFor };
             }
             catch (Exception err)
             {

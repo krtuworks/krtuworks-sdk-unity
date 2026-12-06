@@ -42,8 +42,7 @@ namespace Krtuworks.Internal
     }
 
     /// <summary>
-    /// The platform's cloud mirrors the app's mirrored slots (Steam sync, Steam Cloud; owner decisions D-C1..D-C6
-    /// 2026-11-07): the server is the record, the platform holds each slot's current version as
+    /// The platform's cloud mirrors the app's mirrored slots (Steam sync, Steam Cloud): the server is the record, the platform holds each slot's current version as
     /// <c>krtuworks-&lt;slot&gt;.bin</c> (the server <c>steamCloudFile</c>), Auto-Cloud stays off for those files. SAVE, PROFILE
     /// and SETTINGS are mirrored, DEVICE_SETTINGS never. Per slot three hashes decide (<see cref="Decide"/>): H the
     /// server's, S the platform's, L the last both sides agreed on, on this device, for this player and platform

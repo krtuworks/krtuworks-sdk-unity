@@ -15,30 +15,43 @@ namespace Krtuworks.Unity
 
         static UIDocument? document;
         static PanelSettings? settings;
+        static float? gameScale;
 
         /// <summary>The package's style sheet: the <c>--kw-*</c> properties and every screen's look.</summary>
         internal static StyleSheet? Styles => Resources.Load<StyleSheet>("Krtuworks/KrtuworksUi");
 
-        /// <summary>The panel's root, made on first use; the sort order and the game's style sheets (added after ours) are applied each time.</summary>
-        internal static VisualElement Root(float sortingOrder, IReadOnlyList<StyleSheet>? extraStyles)
+        /// <summary>The panel's scale now: the game's own, or the one that grows with the screen (see <see cref="UiScale"/>).</summary>
+        static void Rescale()
+        {
+            if (settings != null) settings.scale = UiScale.Factor(Screen.width, Screen.height, gameScale);
+        }
+
+        /// <summary>
+        /// The panel's root, made on first use; the sort order, the scale, the theme and the game's style sheets (added after ours) are
+        /// applied each time. <paramref name="scale"/> is the game's own UI scale (1 = the 1280x800 design size), never taken below
+        /// <see cref="UiScale.FloorScale"/>; null scales with the screen.
+        /// </summary>
+        internal static VisualElement Root(float sortingOrder, IReadOnlyList<StyleSheet>? extraStyles, float? scale, bool light)
         {
             if (document == null)
             {
                 settings = ScriptableObject.CreateInstance<PanelSettings>();
                 settings.themeStyleSheet = Resources.Load<ThemeStyleSheet>("Krtuworks/KrtuworksTheme") ?? ScriptableObject.CreateInstance<ThemeStyleSheet>();
-                settings.scaleMode = PanelScaleMode.ScaleWithScreenSize;
-                settings.referenceResolution = new Vector2Int(1280, 720);
-                settings.screenMatchMode = PanelScreenMatchMode.MatchWidthOrHeight;
-                settings.match = 0.5f;
+                settings.scaleMode = PanelScaleMode.ConstantPixelSize;
                 var host = new GameObject(ObjectName) { hideFlags = HideFlags.HideInHierarchy };
                 host.SetActive(false);
                 Object.DontDestroyOnLoad(host);
                 document = host.AddComponent<UIDocument>();
                 document.panelSettings = settings;
                 host.SetActive(true);
+                // The screen can be resized (a window, a rotation): the factor is read again while the panel lives.
+                document.rootVisualElement.schedule.Execute(Rescale).Every(500);
             }
             settings!.sortingOrder = sortingOrder;
+            gameScale = scale;
+            Rescale();
             var root = document.rootVisualElement;
+            root.EnableInClassList("kw-light", light);
             // The root fills the screen: with no screen open the game's own UI under it must still get every click.
             root.pickingMode = PickingMode.Ignore;
             root.styleSheets.Clear();

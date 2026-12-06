@@ -400,6 +400,55 @@ namespace Krtuworks.Tests
         [Test]
         public async Task ACloseWhileAnOpenIsInFlight_TheNextOpenIsFreshAndTheLateSessionIsEnded_ControlWithoutACloseTheyShareTheOpen()
         {
+            await CloseWhileAnOpenIsInFlight();
+        }
+
+        [Test]
+        public async Task ACloseWhileAnOpenIsInFlight_OnAMainThreadLikeContext_TheNextOpenIsStillFresh_ControlWithoutACloseTheyShareTheOpen()
+        {
+            // Unity resumes every await on one thread, in the order the continuations were posted: the same scenario must hold there.
+            await OnOneThread(CloseWhileAnOpenIsInFlight);
+        }
+
+        /// <summary>Runs <paramref name="body"/> on a thread of its own whose awaits all resume on it, one at a time (Unity's main thread).</summary>
+        static Task OnOneThread(Func<Task> body)
+        {
+            var done = new TaskCompletionSource<bool>();
+            var thread = new Thread(() =>
+            {
+                var context = new PumpContext();
+                SynchronizationContext.SetSynchronizationContext(context);
+                try
+                {
+                    var running = body();
+                    running.ContinueWith(_ => context.Complete(), TaskScheduler.Default);
+                    context.Pump();
+                    if (running.IsFaulted) done.SetException(running.Exception!.InnerExceptions);
+                    else if (running.IsCanceled) done.SetCanceled();
+                    else done.SetResult(true);
+                }
+                catch (Exception err) { done.SetException(err); }
+            });
+            thread.Start();
+            return done.Task;
+        }
+
+        sealed class PumpContext : SynchronizationContext
+        {
+            readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Run, object? State)> queue = new System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback, object?)>();
+
+            public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+            public override void Send(SendOrPostCallback d, object? state) => d(state);
+            internal void Complete() => queue.CompleteAdding();
+
+            internal void Pump()
+            {
+                foreach (var item in queue.GetConsumingEnumerable()) item.Run(item.State);
+            }
+        }
+
+        async Task CloseWhileAnOpenIsInFlight()
+        {
             foreach (var closed in new[] { false, true })
             {
                 var server = new FakeServer();

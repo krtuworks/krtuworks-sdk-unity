@@ -15,7 +15,7 @@ namespace Krtuworks.Internal
     }
 
     /// <summary>
-    /// The stats mirror on the platform (Steam sync, stats; owner decision D-S5 2026-11-06). The server is the
+    /// The stats mirror on the platform (Steam sync, stats). The server is the
     /// record: the platform is set to the server's value as soon as the server has it (never an increase, so
     /// nothing counts twice), and the platform's servers get the values at most every 2 minutes, on pause and on
     /// exit. A stat the platform refuses (not published there, another type) is left alone for 5 minutes, then tried again (a stat published since is then mirrored); the rounds in between do not ask the platform again.
