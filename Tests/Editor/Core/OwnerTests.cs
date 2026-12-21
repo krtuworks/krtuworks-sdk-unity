@@ -81,7 +81,7 @@ namespace Krtuworks.Tests
                 Opts = opts,
                 Progress = new ProgressQueue(opts, kept, api, Subject),
                 Events = new EventQueue(opts, kept, clock, api, Subject),
-                Files = new Files(opts, api, kept, Subject, () => identity.Generation, () => { }),
+                Files = new Files(opts, api, kept, Subject, () => identity.Generation, _ => false, () => { }),
             };
         }
 
@@ -471,6 +471,60 @@ namespace Krtuworks.Tests
             await Json.Put(rig.Store, rig.Upload + high, Record(high, "v1", now - 2000));
             await rig.Files.ResumeAsync();
             Assert.That(slot.Taken, Is.EqualTo(new[] { "v1", "v2" }), "the setting ends at v2");
+        }
+
+        [Test]
+        public async Task SavesGoInTheOrderOfTheirCounterNotTheDeviceClock_ControlsASavePredatingTheCounterIsOlderThanANumberedOne()
+        {
+            var server = new FakeServer();
+            var rig = await Build(server);
+            var slot = new SlotFake(server, "settings");
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            PendingUpload Record(string id, string text, long savedAt, long? order) => new PendingUpload { UploadId = id, Owner = A, Slot = "settings", Bytes = Text(text), Sha256 = "x", SavedAt = savedAt, Order = order, V = 2 };
+            // The device clock was two hours ahead when the first was made and right when the second was.
+            await Json.Put(rig.Store, rig.Upload + "u1", Record("u1", "level 5", now + 2 * 3600_000, 1));
+            await Json.Put(rig.Store, rig.Upload + "u2", Record("u2", "level 9", now, 2));
+            Assert.That(UploadLanes.Compare(Record("u1", "", now + 2 * 3600_000, 1), Record("u2", "", now, 2)), Is.LessThan(0), "the counter orders them");
+            // Control: saves made before saves were numbered (no counter) go by the clock among themselves, and before any numbered one.
+            Assert.That(UploadLanes.Compare(Record("a", "", now, null), Record("b", "", now + 1000, null)), Is.LessThan(0));
+            Assert.That(UploadLanes.Compare(Record("a", "", now + 9 * 3600_000, null), Record("b", "", now, 1)), Is.LessThan(0));
+            await rig.Files.ResumeAsync();
+            Assert.That(slot.Taken, Is.EqualTo(new[] { "level 9" }), "the older one is replaced, never sent");
+        }
+
+        [Test]
+        public async Task ASaveWaitingFromAVersionWithoutACounterIsOlderThanANewSaveWhateverItsClockSays()
+        {
+            var server = new FakeServer();
+            var rig = await Build(server);
+            var slot = new SlotFake(server, "settings");
+            var waiting = new PendingUpload { UploadId = "legacy-1", Owner = A, Slot = "settings", Bytes = Text("OLD"), Sha256 = "x", SavedAt = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 5 * 3600_000, Seq = 1, V = 2 };
+            await Json.Put(rig.Store, rig.Upload + "legacy-1", waiting);
+            await rig.Files.SaveAsync("settings", Text("NEW"), false, null, null);
+            Assert.That(slot.Taken, Is.EqualTo(new[] { "NEW" }));
+            Assert.That(await rig.Store.KeysAsync(rig.Upload), Is.Empty, "the older waiting save is gone");
+        }
+
+        [Test]
+        public async Task TheCounterOfALaneKeepsCountingAfterItsSavesWereSentAndAfterARestart_ControlsLanesCountApartAndADeletedAccountTakesItsCounters()
+        {
+            var server = new FakeServer();
+            var rig = await Build(server);
+            var one = new SlotFake(server, "save-1");
+            var two = new SlotFake(server, "save-2");
+            var counters = $"krtu:{rig.Opts.ClientId}:uploadOrder:";
+            for (var i = 0; i < 3; i++) await rig.Files.SaveAsync("save-1", Text($"v{i}"), false, null, null);
+            await rig.Files.SaveAsync("save-2", Text("x"), false, null, null);
+            Assert.That(await rig.Store.KeysAsync(rig.Upload), Is.Empty, "everything was sent");
+            var restarted = new Files(rig.Opts, new Api(rig.Opts, rig.Identity, server, new Clock()), rig.Store, () => rig.Identity.Player?.Subject, () => rig.Identity.Generation, _ => false, () => { });
+            await restarted.SaveAsync("save-1", Text("after restart"), false, null, null);
+            var values = new Dictionary<string, string?>();
+            foreach (var key in await rig.Store.KeysAsync(counters)) values[key.Substring(counters.Length)] = await rig.Store.GetAsync(key);
+            Assert.That(values[$"[\"{A}\",\"save-1\",null]"], Is.EqualTo("4"), "three saves, then one after a restart");
+            Assert.That(values[$"[\"{A}\",\"save-2\",null]"], Is.EqualTo("1"), "lanes count apart");
+            await rig.Files.DeleteAsync(A);
+            Assert.That(await rig.Store.KeysAsync(counters), Is.Empty);
+            Assert.That(one.Taken.Count + two.Taken.Count, Is.EqualTo(5));
         }
 
         [Test]

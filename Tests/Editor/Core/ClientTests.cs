@@ -13,6 +13,9 @@ namespace Krtuworks.Tests
 {
     public class ClientTests
     {
+        /// <summary>The parts the client is made of (the client keeps them private).</summary>
+        static ClientServices Services(KrtuworksClient krtu) => (ClientServices)typeof(KrtuworksClient).GetField("s", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(krtu)!;
+
         const string Terms = "TERMS:v1 PRIVACY:v2";
 
         static async Task<KrtuworksException> Throws(Func<Task> work, string code)
@@ -219,7 +222,7 @@ namespace Krtuworks.Tests
             server.ApplyProgress();
             server.On("POST", "/oidc/token", call =>
             {
-                Assert.That(call.Field("grant_type"), Is.EqualTo(Identity.SteamTicketGrant));
+                Assert.That(call.Field("grant_type"), Is.EqualTo(Platforms.Find("STEAM")!.Ticket!.GrantType));
                 Assert.That(call.Field("ticket"), Is.EqualTo("0a0b0c0d0e0f1011"));
                 Assert.That((bool)FakeServer.VerifyProof(call.Field("assertion")!).ok, "the device key proof rides along");
                 return FakeServer.Ok(FakeServer.TokenAnswer("pw_steam_aaaaaaaaaaaa"));
@@ -744,7 +747,7 @@ namespace Krtuworks.Tests
                     if (order == "same") await SignIn(A);
                     if (order == "refresh")
                     {
-                        var identity = typeof(KrtuworksClient).GetField("identity", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(krtu)!;
+                        var identity = Services(krtu).Identity;
                         await (Task<string>)identity.GetType().GetMethod("AccessTokenAsync", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(identity, new object[] { true })!;
                     }
                     release.SetResult(true);
@@ -752,8 +755,8 @@ namespace Krtuworks.Tests
                 }
                 var expected = order == "other" || order == "after" ? B : order == "same" ? A : null;
                 Assert.That(krtu.Player?.Subject, Is.EqualTo(expected), $"{order}: who is signed in");
-                Assert.That(revoked.Count, Is.EqualTo(1), $"{order}: one revocation");
-                if (order == "other" || order == "same") Assert.That(revoked[0], Is.Not.EqualTo(newRefresh), $"{order}: the new sign-in's token is not revoked");
+                Assert.That(revoked.Count, Is.EqualTo(order == "same" ? 0 : 1), $"{order}: a newer sign-in of the same player lives on the grant the old token belongs to, so nothing is revoked");
+                if (order == "other") Assert.That(revoked[0], Is.Not.EqualTo(newRefresh), $"{order}: the new sign-in's token is not revoked");
                 await krtu.ShutdownAsync();
             }
         }
@@ -816,17 +819,21 @@ namespace Krtuworks.Tests
                         return Task.FromResult($"{scheme}:/callback?code=c&state={q["state"]}&iss={Uri.EscapeDataString("https://id.krtuworks.com/oidc")}");
                     }, default, false);
                 }
-                var sessions = typeof(KrtuworksClient).GetField("sessions", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(krtu)!;
+                var sessions = Services(krtu).Sessions;
                 object? Session() => sessions.GetType().GetProperty("Session", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(sessions);
                 var leaving = krtu.SignOutAsync();
                 if (order == "other")
                 {
                     while (server.Count("POST", "/oidc/token/revocation") == 0) await Task.Delay(5);
-                    await SignIn(B);
-                    await krtu.ReadyAsync();
-                    Assert.That(Session(), Is.Not.Null, "other: B's session is open before A's sign-out finishes");
-                    lock (told) told.Clear();
+                    // The revocation is sent under the identity lock (it ends a grant a sign-in of the same account would reuse): B's sign-in goes after its answer.
+                    var signingIn = SignIn(B);
+                    await Task.Delay(100);
+                    Assert.That(signingIn.IsCompleted, Is.False, "other: B's sign-in waits for the revocation of A");
                     revocationHeld.SetResult(true);
+                    await signingIn;
+                    await krtu.ReadyAsync();
+                    Assert.That(Session(), Is.Not.Null, "other: B's session is open once A's sign-out finished");
+                    lock (told) told.Clear();
                 }
                 if (order == "same")
                 {
@@ -1080,6 +1087,53 @@ namespace Krtuworks.Tests
                     ["importFromPlatform"] = true, ["platformIds"] = new JObject(), ["score"] = null, ["details"] = null, ["rank"] = null, ["entries"] = 0,
                 }),
         };
+
+        [Test]
+        public async Task FinishedLeaderboardPeriods_AreReadByKey_ADeletedPlayerReadsAsOne_AndABoardThatNeverResetsHasNone()
+        {
+            var server = new FakeServer();
+            server.GuestRoutes();
+            server.ConfigRoute(new JObject());
+            server.On("GET", "/v1/leaderboards/daily/entries", call => FakeServer.Ok(new JObject
+            {
+                ["key"] = "daily", ["scope"] = "global", ["sortOrder"] = "DESC", ["display"] = "NUMERIC", ["total"] = 2, ["resetKind"] = "DAILY", ["allTimeKey"] = "best",
+                ["period"] = call.Query.ContainsKey("period") && call.Query["period"] != null ? call.Query["period"] : "2026-12-08",
+                ["startsAt"] = "2026-12-07T00:00:00.000Z", ["endsAt"] = "2026-12-08T00:00:00.000Z", ["periodEntries"] = 40,
+                ["entries"] = new JArray(
+                    new JObject { ["rank"] = 1, ["subject"] = "pw_a", ["name"] = "ada", ["score"] = 9, ["details"] = null, ["updatedAt"] = "2026-12-07T10:00:00.000Z", ["you"] = false, ["deleted"] = false },
+                    new JObject { ["rank"] = 2, ["subject"] = null, ["name"] = null, ["score"] = 7, ["details"] = null, ["updatedAt"] = "2026-12-07T09:00:00.000Z", ["you"] = false, ["deleted"] = true }),
+            }));
+            server.On("GET", "/v1/leaderboards/daily/periods", call => FakeServer.Ok(new JObject
+            {
+                ["key"] = "daily", ["resetKind"] = "DAILY", ["allTimeKey"] = "best", ["current"] = "2026-12-08", ["total"] = 1,
+                ["periods"] = new JArray(new JObject { ["period"] = "2026-12-07", ["startsAt"] = "2026-12-07T00:00:00.000Z", ["endsAt"] = "2026-12-08T00:00:00.000Z", ["entries"] = 40, ["archived"] = 40 }),
+            }));
+            server.On("GET", "/v1/leaderboards/forever/periods", call => FakeServer.Ok(new JObject { ["key"] = "forever", ["resetKind"] = "NONE", ["allTimeKey"] = null, ["current"] = null, ["total"] = 0, ["periods"] = new JArray() }));
+            var krtu = await KrtuworksClient.InitializeAsync(server.Options());
+            await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+            await krtu.ReadyAsync();
+
+            var past = await krtu.GetLeaderboardEntriesAsync("daily", "global", 10, 0, "2026-12-07");
+            Assert.That(server.Calls.Single(c => c.Path == "/v1/leaderboards/daily/entries").Query["period"], Is.EqualTo("2026-12-07"));
+            Assert.That((past.Period, past.ResetKind, past.AllTimeKey, past.PeriodEntries), Is.EqualTo(("2026-12-07", "DAILY", "best", (int?)40)));
+            Assert.That(past.Entries.Select(e => (e.DisplayName, e.Deleted)), Is.EqualTo(new[] { ("ada", false), ("Deleted player", true) }));
+
+            await krtu.GetLeaderboardEntriesAsync("daily");
+            Assert.That(server.Calls.Where(c => c.Path == "/v1/leaderboards/daily/entries").Last().Query.TryGetValue("period", out var sent) ? sent : null, Is.Null, "no period is sent unless the game asks for one");
+
+            var periods = await krtu.GetLeaderboardPeriodsAsync("daily", 5);
+            Assert.That(server.Calls.Single(c => c.Path == "/v1/leaderboards/daily/periods").Query["limit"], Is.EqualTo("5"));
+            Assert.That((periods.Current, periods.Total, periods.Periods[0].Period, periods.Periods[0].Archived), Is.EqualTo(("2026-12-08", 1, "2026-12-07", 40)));
+            var none = await krtu.GetLeaderboardPeriodsAsync("forever");
+            Assert.That((none.ResetKind, none.Periods.Count), Is.EqualTo(("NONE", 0)), "control: a board that never starts over has no periods");
+
+            var calls = server.Calls.Count;
+            await AsyncAssert.ThrowsAsync<ArgumentException>(() => krtu.GetLeaderboardEntriesAsync("daily", "global", 10, 0, ""));
+            await AsyncAssert.ThrowsAsync<ArgumentException>(() => krtu.GetLeaderboardPeriodsAsync("daily", 0));
+            await AsyncAssert.ThrowsAsync<ArgumentException>(() => krtu.GetLeaderboardPeriodsAsync("daily", 10, -1));
+            Assert.That(server.Calls.Count, Is.EqualTo(calls), "nothing was sent for a call that can never be taken");
+            await krtu.ShutdownAsync();
+        }
 
         [Test]
         public async Task LeaderboardsReadAsTypedClasses_ReadsWantTheModuleOn_ArgumentsAreCheckedBeforeAnyCall()

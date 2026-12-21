@@ -119,10 +119,10 @@ namespace Krtuworks.Tests
 
         static IEnumerable<FakeCall> GuestGrants(FakeServer server) => server.Calls.Where(c => c.Path == "/oidc/token" && c.Field("grant_type") == Identity.DeviceKeyGrant);
 
-        static async Task Until(Func<bool> condition, string what)
+        static async Task Until(Func<bool> condition, string what, Func<string>? state = null)
         {
             for (var i = 0; i < 400 && !condition(); i++) await Task.Delay(10);
-            Assert.That(condition(), what);
+            Assert.That(condition(), () => state == null ? what : $"{what}: {state()}");
         }
 
         static Dictionary<string, string> QueryOf(string url) =>
@@ -217,6 +217,30 @@ namespace Krtuworks.Tests
                 Assert.That(host.Kinds, Is.EqualTo(accepts ? new[] { UiScreenKind.Age, UiScreenKind.Terms } : new[] { UiScreenKind.Age, UiScreenKind.Terms, UiScreenKind.Error }));
                 Assert.That(result.Outcome, Is.EqualTo(accepts ? UiOutcome.SignedIn : UiOutcome.Offline));
                 Assert.That(GuestGrants(server).Select(c => c.Field("accepted_terms")), Is.EqualTo(new[] { KrtuworksClient.CurrentTerms, "TERMS:v2 PRIVACY:v1" }));
+                await krtu.ShutdownAsync();
+            }
+        }
+
+        [Test]
+        public async Task OnlyAnExplicitAcceptOnTheTermsScreenSendsTheNewTerms_AnyOtherAnswerEndsOfflineWithNothingGranted_ControlAcceptMakesTheGuest()
+        {
+            foreach (var answer in new[] { UiAnswer.Offline, UiAnswer.Continue, UiAnswer.Accept })
+            {
+                var server = new FakeServer();
+                server.GuestRoutes();
+                var accepted = new List<string?>();
+                server.On("POST", "/oidc/token", call =>
+                {
+                    if (call.Field("accepted_terms") != "TERMS:v3 PRIVACY:v3") return FakeServer.OAuthError("terms_required", "Accept the current terms: TERMS:v3 PRIVACY:v3.");
+                    accepted.Add(call.Field("accepted_terms"));
+                    return FakeServer.Ok(FakeServer.TokenAnswer("pw_guest_aaaaaaaaaaaa"));
+                });
+                var krtu = await Start(server);
+                var host = Script(Birth(2000, 1, 1), Say(answer));
+                var result = await new KrtuworksUi(krtu, host, Opts()).EnsurePlayerAsync();
+                var explicitAccept = answer.Kind == UiAnswerKind.Accept;
+                Assert.That(accepted.Count, Is.EqualTo(explicitAccept ? 1 : 0), answer.Kind.ToString());
+                Assert.That(result.Outcome, Is.EqualTo(explicitAccept ? UiOutcome.SignedIn : UiOutcome.Offline), answer.Kind.ToString());
                 await krtu.ShutdownAsync();
             }
         }
@@ -750,6 +774,9 @@ namespace Krtuworks.Tests
             Assert.That(((DeviceScreen)dialog.Updates[2]).Expired, Is.False, "control: the expired state is gone with the new code");
             Assert.That(device.Codes, Is.EqualTo(3));
 
+            dialog.Answers.Post(UiAnswer.Reopen);
+            await Task.Delay(30);
+            Assert.That(signIn.IsCompleted, Is.False, "an answer the code screen does not use changes nothing");
             dialog.Answers.Post(UiAnswer.Cancel);
             var result = await signIn;
             Assert.That(result.Outcome, Is.EqualTo(UiOutcome.Cancelled));
@@ -824,10 +851,10 @@ namespace Krtuworks.Tests
                         o.PlatformSaveConflicts = true;
                         o.DescribeSave = (_, bytes) => new SaveSummary { Title = Encoding.UTF8.GetString(bytes) };
                     })));
-                await Until(() => host.Shown.Count == 1, "the conflict was shown");
+                await Until(() => host.Shown.Count == 1, "the conflict was shown", () => $"keep {keep}, shown {host.Shown.Count}, calls {string.Join(" ", server.Calls.Select(c => c.Method + c.Path))}");
                 var screen = (ConflictScreen)host.Shown[0];
                 Assert.That(screen.Cards.Select(c => (c.Label, c.Summary?.Title)), Is.EqualTo(new[] { ("Current save", (string?)"server"), ("Steam Cloud", (string?)"steam") }));
-                await Until(() => keep == 1 ? slots["save-1"].Text == "steam" : cloud.Text("save-1") == "server", "the choice was applied");
+                await Until(() => keep == 1 ? slots["save-1"].Text == "steam" : cloud.Text("save-1") == "server", "the choice was applied", () => $"keep {keep}, the server holds {slots["save-1"].Text}, the cloud {cloud.Text("save-1")}, calls {string.Join(" ", server.Calls.Select(c => c.Method + c.Path))}");
                 Assert.That(slots["save-1"].Text, Is.EqualTo(keep == 1 ? "steam" : "server"));
                 ui!.Dispose();
                 await krtu.ShutdownAsync();
@@ -1070,7 +1097,7 @@ namespace Krtuworks.Tests
             server.On("POST", "/v1/me/bug-reports", _ => new Reply { Status = 503, Json = new JObject { ["error"] = new JObject { ["code"] = "unavailable", ["message"] = "later" } } });
             var store = new MemoryStore();
             var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            var launch = new Launch { Id = Guid.NewGuid().ToString(), Owner = owner ?? EventQueue.Anon, Build = "1.0.0", SessionId = CrashedSession, StartedAt = now - (loop ? 100_000 : 400_000), BeatAt = now - (loop ? 90_000 : 300_000), Foreground = true };
+            var launch = new Launch { Id = Guid.NewGuid().ToString(), Owner = owner ?? PlayerData.Anonymous, Build = "1.0.0", SessionId = CrashedSession, StartedAt = now - (loop ? 100_000 : 400_000), BeatAt = now - (loop ? 90_000 : 300_000), Foreground = true };
             await store.SetAsync("krtu:buried.test.native:launch:" + launch.Id, Json.Write(launch));
             if (loop) await store.SetAsync("krtu:buried.test.native:crashLoop", Json.Write(new CrashLoopState { Ends = new List<long> { now - 200_000 } }));
             var krtu = await Start(server, store, config);
@@ -1244,6 +1271,120 @@ namespace Krtuworks.Tests
             Assert.That(await new KrtuworksUi(same, back, Opts()).AskAfterCrashAsync(), Is.EqualTo(UiCrashResult.Cancelled));
             Assert.That(back.Shown.Select(x => ((CrashScreen)x).Text), Is.EqualTo(new[] { "", "my words" }));
             await same.ShutdownAsync();
+        }
+
+        // ── Branches of the saves, the first launch and the sign-in ──────────
+
+        static JObject TheirSave() => new JObject
+        {
+            ["id"] = "fil_bbbbbbbbbbbbbbbbbbbb", ["slot"] = "save-1", ["device"] = null, ["generation"] = 4, ["sizeBytes"] = 3, ["sha256"] = "",
+            ["platform"] = "STEAM", ["build"] = "1.0.0", ["savedAt"] = "2026-06-01T11:00:00Z", ["fromMerge"] = false,
+        };
+
+        static Reply TheirBytes()
+        {
+            var reply = new Reply { Body = new byte[] { 9, 9, 9 } };
+            reply.Headers["etag"] = "\"fil_bbbbbbbbbbbbbbbbbbbb\"";
+            reply.Headers["x-krtu-generation"] = "4";
+            reply.Headers["x-krtu-saved-at"] = "2026-06-01T11:00:00Z";
+            return reply;
+        }
+
+        [Test]
+        public async Task AConflictThatComesBackWhileSavingOverTheOtherSaveAsksAgain_ControlTheSecondAnswerSaves()
+        {
+            var server = new FakeServer();
+            server.GuestRoutes();
+            var theirs = TheirSave();
+            var puts = 0;
+            server.On("GET", "/v1/apps/buried/files/save-1", _ => TheirBytes());
+            server.On("PUT", "/v1/apps/buried/files/save-1", _ =>
+            {
+                puts++;
+                if (puts == 1) return new Reply { Status = 409, Json = new JObject { ["error"] = new JObject { ["code"] = "file_conflict", ["message"] = "x" }, ["current"] = theirs } };
+                var saved = (JObject)theirs.DeepClone();
+                saved["id"] = "fil_cccccccccccccccccccc";
+                return new Reply { Status = 201, Json = new JObject { ["file"] = saved } };
+            });
+            var krtu = await Start(server);
+            await krtu.SignInAsGuestAsync("2000-01-01", KrtuworksClient.CurrentTerms);
+            await krtu.ReadyAsync();
+            var host = Script(Say(UiAnswer.Keep(0)), Say(UiAnswer.Keep(0)));
+            var result = await new KrtuworksUi(krtu, host, Opts()).ChooseSaveAsync("save-1", new byte[] { 1, 2 }, theirs.ToObject<FileVersion>()!);
+            Assert.That(host.Shown.Count, Is.EqualTo(2), "the player was asked again");
+            Assert.That((result.Kept, puts), Is.EqualTo((SaveKept.Here, 2)));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ASlotThatHasNoVersionAnymoreIsSavedWithoutAsking_ASaveCardThatFailsToDescribeItselfShowsNoSummary()
+        {
+            var server = new FakeServer();
+            server.GuestRoutes();
+            server.On("GET", "/v1/apps/buried/files/save-1", _ => new Reply { Status = 404, Json = new JObject { ["error"] = new JObject { ["code"] = "file_not_found", ["message"] = "x" } } });
+            server.On("PUT", "/v1/apps/buried/files/save-1", _ => new Reply { Status = 201, Json = new JObject { ["file"] = TheirSave() } });
+            var krtu = await Start(server);
+            await krtu.SignInAsGuestAsync("2000-01-01", KrtuworksClient.CurrentTerms);
+            await krtu.ReadyAsync();
+            var host = Script();
+            var ui = new KrtuworksUi(krtu, host, Opts());
+            var result = await ui.ChooseSaveAsync("save-1", new byte[] { 1, 2 }, TheirSave().ToObject<FileVersion>()!);
+            Assert.That(result.Kept, Is.EqualTo(SaveKept.Here));
+            Assert.That(host.Shown, Is.Empty, "nothing to choose between");
+            // A describer that throws: the card is shown with no summary (control: the version exists again).
+            server.On("GET", "/v1/apps/buried/files/save-1", _ => TheirBytes());
+            var asked = Script(Say(UiAnswer.Keep(0)));
+            await new KrtuworksUi(krtu, asked, Opts(extra: o => o.DescribeSave = (_, _) => throw new InvalidOperationException("cannot read it"))).ChooseSaveAsync("save-1", new byte[] { 1, 2 }, TheirSave().ToObject<FileVersion>()!);
+            Assert.That(((ConflictScreen)asked.Shown.Single()).Cards.All(c => c.Summary == null));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task AFirstLaunchThatNeedsTheServerAsksUntilItAnswers_ControlAnOnlineLaunchShowsNoSuchScreen()
+        {
+            var server = new FakeServer();
+            server.GuestRoutes();
+            server.Offline.Add("/v1/apps/buried/config");
+            var krtu = await KrtuworksClient.InitializeAsync(server.Options(extra: o =>
+            {
+                o.Delay = Fast;
+                o.Config = KrtuworksAppConfig.FromJson("{\"appId\":\"app_aaaaaaaaaaaaaaaaaaaa\",\"slug\":\"buried\",\"firstLaunch\":\"online\",\"environments\":{\"TEST\":{\"clientId\":\"buried.test.native\"}}}");
+            }));
+            Assert.That(krtu.State, Is.EqualTo(KrtuworksClient.StateFirstLaunchOffline));
+            var retries = 0;
+            var host = new ScriptedHost(screen =>
+            {
+                if (!(screen is ErrorScreen error)) return UiAnswer.Birth(2000, 1, 1, true);
+                Assert.That(error.Retry, "the error offers Try again");
+                if (++retries == 2) server.Offline.Clear();
+                return UiAnswer.Retry;
+            });
+            server.ConfigRoute(new JObject());
+            var result = await new KrtuworksUi(krtu, host, Opts()).EnsurePlayerAsync();
+            Assert.That(result.Outcome, Is.EqualTo(UiOutcome.SignedIn));
+            Assert.That(retries, Is.EqualTo(2));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ASignInTheOwnerAsksForCancelledLeavesTheGameOffline_ControlTheAccessorsReadTheClientsAddresses()
+        {
+            var server = new FakeServer();
+            server.GuestRoutes();
+            var krtu = await Start(server);
+            var host = Manual();
+            var opened = new List<string>();
+            var ui = new KrtuworksUi(krtu, host, Opts(open: opened.Add, extra: o => o.Guests = false));
+            var run = ui.EnsurePlayerAsync();
+            await Until(() => host.Dialogs.Count == 1, "the waiting screen");
+            host.Dialogs[0].Answers.Post(UiAnswer.Cancel);
+            Assert.That((await run).Outcome, Is.EqualTo(UiOutcome.Offline));
+            Assert.That(ui.CanOpenUrl, Is.True);
+            ui.OpenAccountPage();
+            Assert.That(opened.Last(), Is.EqualTo(ui.AccountUrl));
+            Assert.That(ui.T("error.generic"), Is.Not.Empty);
+            Assert.That(ui.Client, Is.SameAs(krtu));
+            await krtu.ShutdownAsync();
         }
     }
 }

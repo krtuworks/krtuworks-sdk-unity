@@ -1,0 +1,14 @@
+{
+  "name": "Krtuworks.Sdk.Mobile.Ads",
+  "rootNamespace": "Krtuworks.Mobile",
+  "references": ["Krtuworks.Sdk", "Krtuworks.Sdk.Mobile"],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": true,
+  "precompiledReferences": ["Newtonsoft.Json.dll"],
+  "autoReferenced": true,
+  "defineConstraints": ["KRTU_MOBILE_ADS"],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

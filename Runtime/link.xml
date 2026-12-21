@@ -3,4 +3,8 @@
 <linker>
   <assembly fullname="Krtuworks.Sdk" preserve="all" />
   <assembly fullname="Krtuworks.Sdk.Steamworks" preserve="all" ignoreIfMissing="1" />
+  <assembly fullname="Krtuworks.Sdk.Mobile" preserve="all" ignoreIfMissing="1" />
+  <assembly fullname="Krtuworks.Sdk.Mobile.Store" preserve="all" ignoreIfMissing="1" />
+  <assembly fullname="Krtuworks.Sdk.Mobile.Ads" preserve="all" ignoreIfMissing="1" />
+  <assembly fullname="Krtuworks.Sdk.Mobile.Identity" preserve="all" ignoreIfMissing="1" />
 </linker>

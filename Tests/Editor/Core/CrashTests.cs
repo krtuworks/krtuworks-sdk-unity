@@ -185,16 +185,16 @@ namespace Krtuworks.Tests
         [Test]
         public void AFixIsToldOnce_TheFirstLookOfAPlayerOnThisDeviceTellsNothingItAlreadyHad_ControlALaterFixIsTold()
         {
-            var first = CrashReports.NewlyFixed(new List<CrashIssueView> { Issue("a", "RESOLVED"), Issue("b", "NEW") }, null);
+            var first = CrashFixedNotes.NewlyFixed(new List<CrashIssueView> { Issue("a", "RESOLVED"), Issue("b", "NEW") }, null);
             Assert.That(first.Fixed, Is.Empty);
-            var second = CrashReports.NewlyFixed(new List<CrashIssueView> { Issue("a", "RESOLVED"), Issue("b", "RESOLVED") }, first.State);
+            var second = CrashFixedNotes.NewlyFixed(new List<CrashIssueView> { Issue("a", "RESOLVED"), Issue("b", "RESOLVED") }, first.State);
             Assert.That(second.Fixed.Select(i => i.Id), Is.EqualTo(new[] { "b" }));
-            Assert.That(CrashReports.NewlyFixed(new List<CrashIssueView> { Issue("b", "RESOLVED") }, second.State).Fixed, Is.Empty);
+            Assert.That(CrashFixedNotes.NewlyFixed(new List<CrashIssueView> { Issue("b", "RESOLVED") }, second.State).Fixed, Is.Empty);
         }
 
         // ── Launches ─────────────────────────────────────────────────────────
 
-        static Launch Marker(string id, long startedAt, long beatAt, bool foreground, bool lowMemory = false, string owner = EventQueue.Anon) => new Launch
+        static Launch Marker(string id, long startedAt, long beatAt, bool foreground, bool lowMemory = false, string owner = PlayerData.Anonymous) => new Launch
         {
             Id = id, Owner = owner, Build = "1.0.0", StartedAt = startedAt, BeatAt = beatAt, Foreground = foreground, LowMemory = lowMemory, UsedMb = lowMemory ? 100 : (int?)null, AvailableMb = lowMemory ? 5 : (int?)null,
         };
@@ -307,6 +307,8 @@ namespace Krtuworks.Tests
             internal int Frames;
             /// <summary>Runs once while the engine is still to draw the picture: a player change before the end of the frame.</summary>
             internal Action? WhileTaking;
+            /// <summary>The engine cannot draw the picture.</summary>
+            internal bool FailShots;
             void Taking()
             {
                 var hook = WhileTaking;
@@ -317,6 +319,7 @@ namespace Krtuworks.Tests
             {
                 Shots += 1;
                 Taking();
+                if (FailShots) throw new InvalidOperationException("the engine cannot draw it");
                 return Task.FromResult<byte[]?>(Jpeg);
             }
             public Task<byte[]?> FrameAsync()
@@ -335,6 +338,86 @@ namespace Krtuworks.Tests
             await krtu.SignInAsGuestAsync("2000-01-01", Terms);
             await krtu.ReadyAsync();
             return krtu;
+        }
+
+        [Test]
+        public async Task ACrashReportTheServerRefusesWithAnErrorOfItsOwnDoesNotBlockTheOnesBehindIt_AndIsGivenUpOnlyAfterTheServerKeptTakingOthers_ControlADownServerGivesNothingUp()
+        {
+            var server = new FakeServer();
+            var kept = new Dictionary<string, Kept>();
+            CrashRoutes(server, kept, new CrashWants());
+            var take = server.RouteFor("POST", "/v1/me/crashes");
+            var down = true;
+            server.OnAsync("POST", "/v1/me/crashes", async call => down || (string?)call.Json!["message"] == "poison"
+                ? new Reply { Status = 500, Json = new JObject { ["error"] = new JObject { ["code"] = "internal_error", ["message"] = "x" } } }
+                : await take(call));
+            var krtu = await Started(server, extra: FakeServer.NoTicks);
+            try
+            {
+                down = true;
+                foreach (var message in new[] { "poison", "first", "second" }) await krtu.ReportCrashAsync(Thrown(message));
+                for (var i = 0; i < 8; i++)
+                {
+                    await krtu.OnlineAsync();
+                }
+                Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(3), "a server that is down: nothing given up, however often");
+                down = false;
+                var behind = await krtu.OnlineAsync();
+                Assert.That(behind.Crashes.Sent, Is.EqualTo(2), "the two behind the refused one went");
+                Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(1));
+                var last = await krtu.OnlineAsync();
+                Assert.That(last.Crashes.Dropped.Select(d => (d.Code, d.Part)), Is.EqualTo(new[] { ("internal_error", "report") }), "refused again after the server took others: given up");
+                Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(0));
+            }
+            finally
+            {
+                await krtu.ShutdownAsync();
+            }
+        }
+
+        [Test]
+        public async Task ARelaunchWithin30SecondsOfACrashIsToldOfItLaterInTheSameRun_MarkedLate_AndItsReportIsMadeThen_ControlOneJudgedAtTheStartIsNotLate()
+        {
+            var store = new MemoryStore();
+            var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            // Seen alive 28 s ago: still looks alive when this launch starts, and is over 3 s into it.
+            await Seed(store, Marker("fresh", now - 60_000, now - 28_000, true, true));
+            // Control: gone for good long ago, judged at the start.
+            await Seed(store, Marker("long-gone", now - 900_000, now - 800_000, true, false));
+            var server = new FakeServer();
+            var kept = new Dictionary<string, Kept>();
+            CrashRoutes(server, kept, new CrashWants());
+            var krtu = await Started(server, store);
+            try
+            {
+                var told = new List<CrashedLastTime>();
+                krtu.CrashedLate += told.Add;
+                var first = krtu.CrashedLastTime!;
+                Assert.That(first.Late, Is.False, "the one judged at the start is not late");
+                Assert.That(kept.Count, Is.EqualTo(0));
+                var until = DateTime.UtcNow.AddSeconds(15);
+                while (told.Count == 0 && DateTime.UtcNow < until) await Task.Delay(100);
+                Assert.That(told.Count, Is.EqualTo(1), "told once, some seconds into the run");
+                Assert.That(told[0].Late, Is.True);
+                Assert.That(told[0].ReportId, Is.Not.Null, "the late one was reported");
+                Assert.That(krtu.CrashedLastTime, Is.SameAs(first), "what the start knew stays what the property says");
+                await krtu.FlushAsync();
+                Assert.That(kept.Values.Single().Body["kind"]!.ToString(), Is.EqualTo("OOM"));
+                Assert.That(await store.KeysAsync(Key("launch:fresh")), Is.Empty, "judged once");
+            }
+            finally
+            {
+                await krtu.ShutdownAsync();
+            }
+            var again = await Started(new FakeServer().WithCrashRoutes(), store);
+            try
+            {
+                Assert.That(again.CrashedLastTime, Is.Null);
+            }
+            finally
+            {
+                await again.ShutdownAsync();
+            }
         }
 
         static string Key(string suffix) => $"krtu:buried.test.native:{suffix}";
@@ -366,8 +449,7 @@ namespace Krtuworks.Tests
                 var lost = await krtu.FlushAsync();
                 Assert.That(lost.Crashes.StoppedBy, Is.EqualTo("network_error"));
                 server.Offline.Remove("/v1/me/crashes");
-                krtu.Online();
-                var sent = await krtu.FlushAsync();
+                var sent = await krtu.OnlineAsync();
                 Assert.That(sent.Crashes.Sent, Is.EqualTo(2));
                 var posted = server.Calls.Where(c => c.Method == "POST" && c.Path == "/v1/me/crashes").Select(c => c.Json!).ToList();
                 Assert.That(JToken.DeepEquals(posted[1], posted[0]), Is.True, "the lost one went again exactly as made");
@@ -484,13 +566,11 @@ namespace Krtuworks.Tests
                 Assert.That(waits.Crashes.StoppedBy, Is.EqualTo("unavailable"));
                 Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(1), "a busy server keeps it");
                 refuse = new Reply { Status = 403, Json = new JObject { ["error"] = new JObject { ["code"] = "module_disabled", ["message"] = "off for now" } } };
-                krtu.Online();
-                var later = await krtu.FlushAsync();
+                var later = await krtu.OnlineAsync();
                 Assert.That(later.Crashes.StoppedBy, Is.EqualTo("module_disabled"));
                 Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(1), "a refusal that can lift keeps it");
                 refuse = new Reply { Status = 400, Json = new JObject { ["error"] = new JObject { ["code"] = "invalid_request", ["message"] = "never" } } };
-                krtu.Online();
-                var dropped = await krtu.FlushAsync();
+                var dropped = await krtu.OnlineAsync();
                 Assert.That(dropped.Crashes.Dropped.Select(d => (d.Code, d.Part)), Is.EqualTo(new[] { ("invalid_request", "report") }));
                 Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(0));
             }
@@ -632,6 +712,39 @@ namespace Krtuworks.Tests
         }
 
         [Test]
+        public async Task AFixHandlerThatReportsACrashAndWaitsForItCompletesAndTheFixIsToldOnce()
+        {
+            var server = new FakeServer();
+            CrashRoutes(server, new Dictionary<string, Kept>(), new CrashWants());
+            var issues = new List<CrashIssueView> { Issue("crs_a", "NEW") };
+            server.On("GET", "/v1/me/crashes", _ => FakeServer.Ok(new JObject { ["issues"] = JArray.FromObject(issues), ["serverTime"] = Clock.IsoNow() }));
+            var krtu = await Started(server);
+            try
+            {
+                await krtu.ReportCrashAsync(new Exception("here"));
+                var told = new List<string>();
+                var completed = new List<bool>();
+                krtu.CrashFixed += i =>
+                {
+                    told.Add(i.Id);
+                    // The game's handler waits (with a limit, so a regression fails instead of hanging) for the report API on the thread that tells it.
+                    completed.Add(krtu.ReportCrashAsync(new Exception("while told")).Wait(8_000));
+                };
+                issues = new List<CrashIssueView> { Issue("crs_a", "RESOLVED") };
+                var look = krtu.MyCrashesAsync();
+                Assert.That(await Task.WhenAny(look, Task.Delay(10_000)), Is.SameAs(look), "a handler that waits for the report API must not wait on the look's own section");
+                await look;
+                await krtu.MyCrashesAsync();
+                Assert.That(told, Is.EqualTo(new[] { "crs_a" }));
+                Assert.That(completed, Is.EqualTo(new[] { true }), "the report the handler waited for was made");
+            }
+            finally
+            {
+                await krtu.ShutdownAsync();
+            }
+        }
+
+        [Test]
         public async Task AHangIsReportedWhenTheMainLoopStopsWhileTheAppIsInFront_AtMostOnceAMinute_ControlsAnAppInTheBackgroundOrAFreshLoopIsNoHang()
         {
             var server = new FakeServer();
@@ -681,6 +794,8 @@ namespace Krtuworks.Tests
             internal readonly List<string> Discarded = new List<string>();
             /// <summary>The player's folder cannot be removed (busy): it stays.</summary>
             internal bool KeepFolders;
+            /// <summary>Looking for folders fails (the folder is not readable).</summary>
+            internal bool FailFind;
 
             internal void Add(string id, byte[] data, DateTimeOffset at)
             {
@@ -688,7 +803,7 @@ namespace Krtuworks.Tests
                 Files[id] = data;
             }
 
-            public Task<IReadOnlyList<CrashDump>> FindAsync() => Task.FromResult<IReadOnlyList<CrashDump>>(Folders.ToList());
+            public Task<IReadOnlyList<CrashDump>> FindAsync() => FailFind ? throw new IOException("not readable") : Task.FromResult<IReadOnlyList<CrashDump>>(Folders.ToList());
             public Task<byte[]?> ReadAsync(string id) => Task.FromResult(Files.TryGetValue(id, out var d) ? d : null);
             public Task DiscardAsync(string id)
             {
@@ -708,7 +823,7 @@ namespace Krtuworks.Tests
             var store = new MemoryStore();
             var now = DateTimeOffset.UtcNow;
             // Injected: the launch that died in front, with a build of its own, and what its crash left in the temp folder.
-            await Seed(store, new Launch { Id = "dead", Owner = EventQueue.Anon, Build = "0.9.0", SessionId = "ses_deadaaaaaaaaaaaaaaa", StartedAt = now.AddMinutes(-20).ToUnixTimeMilliseconds(), BeatAt = now.AddSeconds(-100).ToUnixTimeMilliseconds(), Foreground = true });
+            await Seed(store, new Launch { Id = "dead", Owner = PlayerData.Anonymous, Build = "0.9.0", SessionId = "ses_deadaaaaaaaaaaaaaaa", StartedAt = now.AddMinutes(-20).ToUnixTimeMilliseconds(), BeatAt = now.AddSeconds(-100).ToUnixTimeMilliseconds(), Foreground = true });
             var dumps = new FakeDumps { KeepFolders = true };
             dumps.Add("Crash_2026-12-01_1", Minidump(2048), now.AddSeconds(-95));
             dumps.Add("Crash_2026-12-01_2", Encoding.ASCII.GetBytes("not a dump at all"), now.AddSeconds(-60));
@@ -794,14 +909,12 @@ namespace Krtuworks.Tests
             var krtu = await Started(server, extra: o => o.CrashDumps = dumps);
             try
             {
-                krtu.Online();
-                var busy = await krtu.FlushAsync();
+                var busy = await krtu.OnlineAsync();
                 Assert.That(busy.Crashes.StoppedBy, Is.EqualTo("storage_not_ready"));
                 Assert.That(dumps.Discarded, Is.Empty, "the dump is still needed");
                 Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(1));
                 putAnswer = new Reply { Status = 409, Json = new JObject { ["error"] = new JObject { ["code"] = "dump_too_late", ["message"] = "late" } } };
-                krtu.Online();
-                var late = await krtu.FlushAsync();
+                var late = await krtu.OnlineAsync();
                 Assert.That(late.Crashes.Dropped.Select(d => (d.Code, d.Part)), Is.EqualTo(new[] { ("dump_too_late", "dump") }));
                 Assert.That(dumps.Discarded, Is.EqualTo(new[] { "Crash_b" }));
                 Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(0));
@@ -900,7 +1013,7 @@ namespace Krtuworks.Tests
                 // The frame loop never ticks by itself: the tests take frames by hand.
                 o.Delay = (t, c) => Task.Delay(Timeout.Infinite, c);
             }));
-            return new CrashReports(opts, store, null!, () => who.Owner, () => who.Turn, () => who.Owner == EventQueue.Anon ? null : who.Owner, () => who.Session,
+            return new CrashReports(opts, store, null!, () => who.Owner, () => who.Turn, () => who.Owner == PlayerData.Anonymous ? null : who.Owner, () => who.Session,
                 () => true, () => who.StatsOn, () => new CrashSettings { Media = true, FramesPerSecond = 1, HangSeconds = 5 }, () => who.Level, _ => true);
         }
 
@@ -974,11 +1087,11 @@ namespace Krtuworks.Tests
         public void TheRingKeepsTheLastFifteenSeconds_FramesFromBeforeMinutesInTheBackgroundAreNotOfTheCrash_ControlRecentFramesAre()
         {
             var now = 1_000_000_000L;
-            Assert.That(CrashReports.Fresh(new RingFrame { TakenMs = now - 600_000 }, now), Is.False, "ten minutes in the background");
-            Assert.That(CrashReports.Fresh(new RingFrame { TakenMs = now - 15_000 }, now), Is.False);
-            Assert.That(CrashReports.Fresh(new RingFrame { TakenMs = now + 5_000 }, now), Is.False, "a clock set back");
-            Assert.That(CrashReports.Fresh(new RingFrame { TakenMs = now - 14_999 }, now), Is.True);
-            Assert.That(CrashReports.Fresh(new RingFrame { TakenMs = now }, now), Is.True);
+            Assert.That(CrashPictures.Fresh(new RingFrame { TakenMs = now - 600_000 }, now), Is.False, "ten minutes in the background");
+            Assert.That(CrashPictures.Fresh(new RingFrame { TakenMs = now - 15_000 }, now), Is.False);
+            Assert.That(CrashPictures.Fresh(new RingFrame { TakenMs = now + 5_000 }, now), Is.False, "a clock set back");
+            Assert.That(CrashPictures.Fresh(new RingFrame { TakenMs = now - 14_999 }, now), Is.True);
+            Assert.That(CrashPictures.Fresh(new RingFrame { TakenMs = now }, now), Is.True);
         }
 
         [Test]
@@ -1039,8 +1152,7 @@ namespace Krtuworks.Tests
             var first = await Started(server1, store, o => o.CrashDumps = dumps);
             try
             {
-                first.Online();
-                var offline = await first.FlushAsync();
+                var offline = await first.OnlineAsync();
                 Assert.That(offline.Crashes.StoppedBy, Is.EqualTo("unavailable"));
                 Assert.That((await first.WaitingAsync()).CrashReports, Is.EqualTo(1));
             }
@@ -1126,14 +1238,14 @@ namespace Krtuworks.Tests
             await Seed(store, Marker("oom", now - 400_000, now - 300_000, true, true, "pw_oomoomoomoom"));
             await Seed(store, Marker("plain", now - 400_000, now - 300_000, true, false, "pw_plainplainpl"));
             await Seed(store, Marker("back", now - 400_000, now - 300_000, false, false, "pw_backbackback"));
-            await Seed(store, Marker("anon", now - 400_000, now - 300_000, true, false, EventQueue.Anon));
-            var reports = Bare(new Who { Owner = EventQueue.Anon }, store);
+            await Seed(store, Marker("anon", now - 400_000, now - 300_000, true, false, PlayerData.Anonymous));
+            var reports = Bare(new Who { Owner = PlayerData.Anonymous }, store);
             await reports.StartAsync();
             await reports.EndAsync();
             Assert.That(await store.GetAsync(Key("crashesFixed:pw_oomoomoomoom")), Is.Not.Null, "an out-of-memory report was queued for them");
             Assert.That(await store.GetAsync(Key("crashesFixed:pw_plainplainpl")), Is.Not.Null, "an end in front of them with nothing to report");
             Assert.That(await store.GetAsync(Key("crashesFixed:pw_backbackback")), Is.Null, "gone in the background is no crash");
-            Assert.That(await store.GetAsync(Key($"crashesFixed:{EventQueue.Anon}")), Is.Null, "no player, no record");
+            Assert.That(await store.GetAsync(Key($"crashesFixed:{PlayerData.Anonymous}")), Is.Null, "no player, no record");
         }
 
         [Test]
@@ -1144,12 +1256,174 @@ namespace Krtuworks.Tests
             await Seed(store, new Launch { Id = "dead", Owner = "pw_dumpdumpdump", Build = "0.9.0", StartedAt = now.AddMinutes(-20).ToUnixTimeMilliseconds(), BeatAt = now.AddSeconds(-100).ToUnixTimeMilliseconds(), Foreground = false });
             var dumps = new FakeDumps();
             dumps.Add("Crash_mine", Minidump(128), now.AddSeconds(-95));
-            var reports = Bare(new Who { Owner = EventQueue.Anon }, store, dumps: dumps);
+            var reports = Bare(new Who { Owner = PlayerData.Anonymous }, store, dumps: dumps);
             await reports.StartAsync();
             await reports.EndAsync();
             Assert.That((await store.KeysAsync(Key("crashes:pw_dumpdumpdump:"))).Count, Is.EqualTo(1));
             Assert.That(await store.GetAsync(Key("crashesFixed:pw_dumpdumpdump")), Is.Not.Null);
-            Assert.That(await store.GetAsync(Key($"crashesFixed:{EventQueue.Anon}")), Is.Null);
+            Assert.That(await store.GetAsync(Key($"crashesFixed:{PlayerData.Anonymous}")), Is.Null);
+        }
+
+        // ── Branches of the queue, the send and the capture ──────────────────
+
+        [Test]
+        public async Task AGoneAccountDropsItsReportsItsDumpFolderItsFixedRecordAndItsHistory_ControlAnotherPlayersStay()
+        {
+            var who = new Who();
+            var store = new MemoryStore();
+            var dumps = new FakeDumps { KeepFolders = true };
+            var reports = Bare(who, store, dumps: dumps);
+            reports.NoteEvent(new WireEvent { Type = "screen_view", CreatedAt = Clock.IsoNow() });
+            reports.Log("of the gone one");
+            var gone = await reports.CaptureAsync(CrashStacks.Describe(Thrown("gone")), new CrashReportInput(), pictures: false);
+            await Json.Put(store, Key("crashes:pw_aaaaaaaaaaaa:with-dump"), new WaitingCrash { ReportId = "with-dump", DumpId = "Crash_1" });
+            who.Owner = "pw_bbbbbbbbbbbb";
+            var other = await reports.CaptureAsync(CrashStacks.Describe(Thrown("other")), new CrashReportInput(), pictures: false);
+            Assert.That(await store.GetAsync(Key("crashesFixed:pw_aaaaaaaaaaaa")), Is.Not.Null);
+            await reports.DropAsync("pw_aaaaaaaaaaaa");
+            Assert.That(await store.KeysAsync(Key("crashes:pw_aaaaaaaaaaaa:")), Is.Empty);
+            Assert.That(await store.GetAsync(Key("crashesFixed:pw_aaaaaaaaaaaa")), Is.Null);
+            Assert.That(dumps.Discarded, Is.EqualTo(new[] { "Crash_1" }));
+            Assert.That((await Waiting(store, "pw_bbbbbbbbbbbb", other!)).ReportId, Is.EqualTo(other), "control: the other player's report stays");
+            Assert.That(gone, Is.Not.Null);
+            await reports.EndAsync();
+        }
+
+        [Test]
+        public async Task TheLogKeepsTheNewestCharactersOnly_ControlAShortLogKeepsEveryLine()
+        {
+            var who = new Who();
+            var store = new MemoryStore();
+            var reports = Bare(who, store);
+            reports.Log("first line");
+            var short1 = await reports.CaptureAsync(CrashStacks.Describe(Thrown("short")), new CrashReportInput(), pictures: false);
+            Assert.That((string)(await Waiting(store, who.Owner, short1!)).Body["log"]!, Does.Contain("first line"));
+            for (var i = 0; i < 100; i++) reports.Log(new string('x', 900) + i);
+            var long1 = await reports.CaptureAsync(CrashStacks.Describe(Thrown("long")), new CrashReportInput(), pictures: false);
+            var log = (string)(await Waiting(store, who.Owner, long1!)).Body["log"]!;
+            Assert.That(log.Length, Is.LessThanOrEqualTo(CrashBody.LogChars));
+            Assert.That(log, Does.Not.Contain("first line"), "the oldest lines went");
+            Assert.That(log, Does.Contain("x99"), "the newest stays");
+            await reports.EndAsync();
+        }
+
+        [Test]
+        public async Task APictureTheEngineCannotDrawLeavesTheReportWithoutIt_ControlADrawnOneIsKept()
+        {
+            var who = new Who();
+            var store = new MemoryStore();
+            var capture = new FakeCapture { FailShots = true };
+            var reports = Bare(who, store, capture);
+            reports.ApplySettings();
+            var without = await reports.CaptureAsync(CrashStacks.Describe(Thrown("no picture")), new CrashReportInput());
+            Assert.That((await Waiting(store, who.Owner, without!)).Screenshot, Is.Null);
+            capture.FailShots = false;
+            var with = await reports.CaptureAsync(CrashStacks.Describe(Thrown("with picture")), new CrashReportInput());
+            Assert.That((await Waiting(store, who.Owner, with!)).Screenshot, Is.Not.Null);
+            await reports.EndAsync();
+        }
+
+        [Test]
+        public async Task AFullQueueMakesNoReport_AndTheRememberedCrashesAreForgottenOnceTheyAreMany_ControlAFreeQueueMakesOne()
+        {
+            var who = new Who();
+            var store = new MemoryStore();
+            var reports = Bare(who, store);
+            for (var i = 0; i < 50; i++) await Json.Put(store, Key($"crashes:{who.Owner}:old{i}"), new WaitingCrash { ReportId = $"old{i}" });
+            for (var i = 0; i < 205; i++) Assert.That(await reports.CaptureAsync(CrashStacks.Describe(Thrown($"crash {i}")), new CrashReportInput(), pictures: false), Is.Null, $"{i}");
+            Assert.That(await reports.WaitingAsync(), Is.EqualTo(50));
+            await store.DeleteAsync(Key($"crashes:{who.Owner}:old0"));
+            Assert.That(await reports.CaptureAsync(CrashStacks.Describe(Thrown("crash 300")), new CrashReportInput(), pictures: false), Is.Not.Null);
+            await reports.EndAsync();
+        }
+
+        [Test]
+        public async Task APictureThatCannotBeReadBackAndADumpThatIsGoneAreLetGoWithTheirCodes_ControlTheReportItselfGoes()
+        {
+            var server = new FakeServer();
+            var kept = new Dictionary<string, Kept>();
+            CrashRoutes(server, kept, new CrashWants { Screenshot = true, Dump = true });
+            var store = new MemoryStore();
+            var dumps = new FakeDumps();
+            var krtu = await Started(server, store, o => o.CrashDumps = dumps);
+            try
+            {
+                var native = new JObject { ["kind"] = "NATIVE", ["reportId"] = "n1" };
+                await Json.Put(store, Key($"crashes:{Player}:n1"), new WaitingCrash { ReportId = "n1", MadeAt = 1, Body = native, DumpId = "Crash_gone" });
+                await Json.Put(store, Key($"crashes:{Player}:s1"), new WaitingCrash { ReportId = "s1", MadeAt = 2, Body = new JObject { ["reportId"] = "s1" }, Screenshot = new WaitingShot { Bytes = "!!not base64!!", Type = "image/jpeg" } });
+                var result = (await krtu.FlushAsync()).Crashes;
+                Assert.That(result.Dropped.Select(d => (d.ReportId, d.Code, d.Part)), Is.EquivalentTo(new[] { ("n1", "dump_missing", "dump"), ("s1", "invalid_screenshot", "screenshot") }));
+                Assert.That(result.Sent, Is.EqualTo(2), "control: both reports went");
+                Assert.That((await krtu.WaitingAsync()).CrashReports, Is.EqualTo(0));
+            }
+            finally
+            {
+                await krtu.ShutdownAsync();
+            }
+        }
+
+        [Test]
+        public async Task CrashFoldersThatCannotBeListedLeaveTheLaunchWorking_ControlFoldersThatCanAreFound()
+        {
+            var store = new MemoryStore();
+            var dumps = new FakeDumps { FailFind = true };
+            var server = new FakeServer();
+            var kept = new Dictionary<string, Kept>();
+            CrashRoutes(server, kept, new CrashWants());
+            var krtu = await Started(server, store, o => o.CrashDumps = dumps);
+            try { Assert.That(krtu.CrashedLastTime, Is.Null); }
+            finally { await krtu.ShutdownAsync(); }
+            dumps.FailFind = false;
+            dumps.Add("Crash_ok", Minidump(64), DateTimeOffset.UtcNow.AddSeconds(-30));
+            var server2 = new FakeServer();
+            CrashRoutes(server2, new Dictionary<string, Kept>(), new CrashWants());
+            var again = await Started(server2, store, o => o.CrashDumps = dumps);
+            try { Assert.That(again.CrashedLastTime?.ReportId, Is.Not.Null); }
+            finally { await again.ShutdownAsync(); }
+        }
+
+        [Test]
+        public async Task ALaunchBeatsEveryFewSecondsAndPastItsFirstSecondsClearsTheLoopRecord_ControlNeitherBeforeThat()
+        {
+            var store = new MemoryStore();
+            var opts = Resolved.From(new FakeServer().Options());
+            long clock = 1_000_000;
+            var watch = new CrashLaunchWatch(opts, store, () => "pw_aaaaaaaaaaaa", () => null, () => clock);
+            await watch.StartAsync(null);
+            var key = Key("launch:" + watch.Id);
+            Assert.That(JObject.Parse((await store.GetAsync(key))!)["beatAt"]!.Value<long>(), Is.EqualTo(1_000_000));
+            await store.SetAsync(Key("crashLoop"), "{\"ends\":[1]}");
+            clock += 4_000;
+            await watch.TickAsync();
+            Assert.That(JObject.Parse((await store.GetAsync(key))!)["beatAt"]!.Value<long>(), Is.EqualTo(1_000_000), "not due yet");
+            Assert.That(await store.GetAsync(Key("crashLoop")), Is.Not.Null, "control: still in its first seconds");
+            clock += 2_000;
+            await watch.TickAsync();
+            Assert.That(JObject.Parse((await store.GetAsync(key))!)["beatAt"]!.Value<long>(), Is.EqualTo(1_006_000));
+            clock += 30_000;
+            await watch.TickAsync();
+            Assert.That(await store.GetAsync(Key("crashLoop")), Is.Null, "past its first seconds the earlier early ends no longer make a loop");
+            await watch.EndAsync(() => { });
+            Assert.That(await store.GetAsync(key), Is.Null, "a clean end removes the marker");
+            await watch.TickAsync();
+            Assert.That(await store.GetAsync(key), Is.Null, "an ended launch beats no more");
+        }
+
+        [Test]
+        public void AHangIsOneAMinuteAndOnlyInFrontOfAStampedLoop_ControlsABackgroundAppAndAForbiddenModuleAreNone()
+        {
+            var opts = Resolved.From(new FakeServer().Options());
+            long clock = 1_000_000;
+            var watch = new CrashLaunchWatch(opts, new MemoryStore(), () => "pw_a", () => null, () => clock);
+            Assert.That(watch.HangNow(clock + 99_000, 5_000, () => true), Is.Null, "a loop never stamped is no hang");
+            watch.Stamp();
+            Assert.That(watch.HangNow(clock + 2_000, 5_000, () => true), Is.Null, "a short gap");
+            Assert.That(watch.HangNow(clock + 6_000, 5_000, () => false), Is.Null, "the module is off");
+            Assert.That(watch.HangNow(clock + 6_000, 5_000, () => true), Is.EqualTo("The main loop stopped for 6 s"));
+            Assert.That(watch.HangNow(clock + 7_000, 5_000, () => true), Is.Null, "one a minute");
+            Assert.That(watch.HangNow(clock + 70_000, 5_000, () => true), Does.StartWith("The main loop stopped"));
+            watch.SetForeground(false);
+            Assert.That(watch.HangNow(clock + 200_000, 5_000, () => true), Is.Null, "in the background");
         }
     }
 
@@ -1168,5 +1442,6 @@ namespace Krtuworks.Tests
             server.AcceptEvents(new List<JObject>());
             return server;
         }
+
     }
 }

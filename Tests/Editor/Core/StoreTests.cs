@@ -44,16 +44,71 @@ namespace Krtuworks.Tests
             Assert.That(await new FileStore(dir).GetAsync("krtu:app.test.native:events:pw_a/b"), Is.EqualTo("{\"x\":1}"), "a new launch reads what the last one wrote");
         }
 
+        static string LongKey => "krtu:buried.studio.test.native:crashes:pw_guest_aaaaaaaaaaaa:0192f2a1-0000-7000-8000-0000000000aa";
+
+        [Test]
+        public async Task ALongKeyIsStoredUnderAShortNameAndStillListedAndRead_ControlAShortKeyKeepsItsName()
+        {
+            var store = new FileStore(dir);
+            await store.SetAsync(LongKey, "long");
+            await store.SetAsync("krtu:app:short", "short");
+            Assert.That(Directory.GetFiles(dir).Select(f => Path.GetFileName(f).Length), Has.All.LessThan(60), "no file name grows with the key: a deep folder never passes the path limit");
+            Assert.That(await new FileStore(dir).GetAsync(LongKey), Is.EqualTo("long"));
+            Assert.That(await store.KeysAsync("krtu:buried.studio.test.native:crashes:"), Is.EqualTo(new[] { LongKey }));
+            await store.SetAsync(LongKey, "again");
+            Assert.That(await store.GetAsync(LongKey), Is.EqualTo("again"));
+            Assert.That((await store.KeysAsync("krtu:")).OrderBy(k => k, StringComparer.Ordinal), Is.EqualTo(new[] { "krtu:app:short", LongKey }), "listed once");
+            Assert.That(File.Exists(Path.Combine(dir, Krtuworks.Internal.Ids.Base64Url("krtu:app:short") + ".v")), Is.True, "control: a short key keeps the name it always had");
+            await store.DeleteAsync(LongKey);
+            Assert.That(await store.GetAsync(LongKey), Is.Null);
+            Assert.That(await store.KeysAsync("krtu:buried"), Is.Empty);
+            Assert.That(Directory.GetFiles(dir).Select(Path.GetFileName), Is.EqualTo(new[] { Krtuworks.Internal.Ids.Base64Url("krtu:app:short") + ".v" }), "nothing of the long key is left");
+        }
+
+        [Test]
+        public async Task AFileAnOlderSdkWroteUnderALongKeysOldNameIsStillReadListedAndReplaced()
+        {
+            var store = new FileStore(dir);
+            File.WriteAllText(Path.Combine(dir, Krtuworks.Internal.Ids.Base64Url(LongKey) + ".v"), "from 1.2.0");
+            Assert.That(await store.GetAsync(LongKey), Is.EqualTo("from 1.2.0"));
+            Assert.That(await store.KeysAsync("krtu:buried"), Is.EqualTo(new[] { LongKey }));
+            await store.SetAsync(LongKey, "from now");
+            Assert.That(await store.GetAsync(LongKey), Is.EqualTo("from now"));
+            Assert.That(await store.KeysAsync("krtu:buried"), Is.EqualTo(new[] { LongKey }), "one key, not two");
+            Assert.That(File.Exists(Path.Combine(dir, Krtuworks.Internal.Ids.Base64Url(LongKey) + ".v")), Is.False, "the old file went with the new one");
+            File.WriteAllText(Path.Combine(dir, Krtuworks.Internal.Ids.Base64Url(LongKey + "2") + ".v"), "x");
+            await store.DeleteAsync(LongKey + "2");
+            Assert.That(await store.GetAsync(LongKey + "2"), Is.Null, "an old file is deleted with its key");
+        }
+
+        [Test]
+        public async Task ALongKeyWrittenWithoutItsValueIsNotListed()
+        {
+            var store = new FileStore(dir);
+            await store.SetAsync(LongKey, "v");
+            foreach (var f in Directory.GetFiles(dir, "*.long")) File.Delete(f);
+            Assert.That(await store.KeysAsync("krtu:buried"), Is.Empty, "a write cut short between the two files lists nothing");
+        }
+
+        [Test]
+        public async Task SealedFilesUnderALongKeyOpenAfterARelaunch()
+        {
+            var master = new FixedKey { Key = Key(1) };
+            await new SealedFileStore(dir, master, ProcessScope.Single).SetAsync(LongKey, "secret");
+            Assert.That(await new SealedFileStore(dir, master, ProcessScope.Single).GetAsync(LongKey), Is.EqualTo("secret"));
+            Assert.That(Directory.GetFiles(dir).Select(f => Path.GetFileName(f).Length), Has.All.LessThan(60));
+        }
+
         [Test]
         public async Task SealedFilesOpenOnlyWithTheirKeyAndUnderTheirName_ControlTheRightKeyOpensThem()
         {
             var master = new FixedKey { Key = Key(1) };
-            var store = new SealedFileStore(dir, master);
+            var store = new SealedFileStore(dir, master, ProcessScope.Single);
             await store.SetAsync("krtu:app:tokens", "{\"refreshToken\":\"secret-value\"}");
             var files = Directory.GetFiles(dir, "*.v");
             Assert.That(files.Length, Is.EqualTo(1));
             Assert.That(File.ReadAllText(files[0]), Does.Not.Contain("secret-value"), "nothing readable on disk");
-            Assert.That(await new SealedFileStore(dir, new FixedKey { Key = Key(1) }).GetAsync("krtu:app:tokens"), Is.EqualTo("{\"refreshToken\":\"secret-value\"}"), "control: the same key opens it after a relaunch");
+            Assert.That(await new SealedFileStore(dir, new FixedKey { Key = Key(1) }, ProcessScope.Single).GetAsync("krtu:app:tokens"), Is.EqualTo("{\"refreshToken\":\"secret-value\"}"), "control: the same key opens it after a relaunch");
 
             // Moved under another key name: the tag binds the name, so it does not open there.
             var moved = files[0].Replace(Path.GetFileName(files[0]), Krtuworks.Internal.Ids.Base64Url("krtu:app:deviceKey") + ".v");
@@ -62,20 +117,20 @@ namespace Krtuworks.Tests
             Assert.That(File.Exists(moved), Is.False, "a file that does not open is removed: the SDK starts as a new device");
 
             // A locked key store right now: nothing readable, nothing lost.
-            var locked = new SealedFileStore(dir, new FixedKey { Key = null });
+            var locked = new SealedFileStore(dir, new FixedKey { Key = null }, ProcessScope.Single);
             Assert.That(await locked.GetAsync("krtu:app:tokens"), Is.Null);
             Assert.That(File.Exists(files[0]), Is.True, "a missing key never deletes a secret");
             await AsyncAssert.ThrowsAsync<KrtuworksException>(() => locked.SetAsync("krtu:app:tokens", "x"));
 
             // Another key (another device, a backup restored without its key): the file goes.
-            Assert.That(await new SealedFileStore(dir, new FixedKey { Key = Key(2) }).GetAsync("krtu:app:tokens"), Is.Null);
+            Assert.That(await new SealedFileStore(dir, new FixedKey { Key = Key(2) }, ProcessScope.Single).GetAsync("krtu:app:tokens"), Is.Null);
             Assert.That(File.Exists(files[0]), Is.False);
         }
 
         [Test]
         public async Task ATamperedSealedFileIsRefused()
         {
-            var store = new SealedFileStore(dir, new FixedKey { Key = Key(3) });
+            var store = new SealedFileStore(dir, new FixedKey { Key = Key(3) }, ProcessScope.Single);
             await store.SetAsync("k", "value");
             var file = Directory.GetFiles(dir, "*.v").Single();
             var bytes = File.ReadAllBytes(file);

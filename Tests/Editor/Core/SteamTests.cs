@@ -185,6 +185,22 @@ namespace Krtuworks.Tests
         }
 
         [Test]
+        public async Task ALicenceTicketIsAskedForTheLicenceIdentity_ControlTheSignInTicketIsNot()
+        {
+            var steam = new FakeBackend();
+            var sync = new SteamAchievementSync(steam);
+            var pending = sync.GetLicenceTicketAsync();
+            sync.OnTicketAnswer(7, new byte[] { 0x0a, 0x0b }, 2);
+            Assert.That(await pending, Is.EqualTo("0a0b"));
+            Assert.That(steam.Requested, Is.EqualTo(new[] { "krtuworks-licence" }));
+            steam.NextHandle = 8;
+            var signIn = sync.GetWebApiTicketAsync();
+            sync.OnTicketAnswer(8, new byte[] { 0x01 }, 1);
+            await signIn;
+            Assert.That(steam.Requested, Is.EqualTo(new[] { "krtuworks-licence", "krtuworks-id" }), "control: the sign-in ticket keeps its own identity");
+        }
+
+        [Test]
         public async Task ATicketNeverSentIsCancelledByItsText_ControlAnUnknownOrAlreadyCancelledOneIsNot()
         {
             var steam = new FakeBackend();

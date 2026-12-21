@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Collections.Generic;
+using Krtuworks.Internal;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
 
@@ -61,12 +62,7 @@ namespace Krtuworks
         {
             var trimmed = text?.Trim();
             if (string.IsNullOrEmpty(trimmed)) return null;
-            if (trimmed!.Length > max)
-            {
-                // Never cut a surrogate pair in half.
-                var end = char.IsHighSurrogate(trimmed[max - 1]) ? max - 1 : max;
-                trimmed = trimmed.Substring(0, end).Trim();
-            }
+            trimmed = TextLimits.Clip(trimmed!, max).Trim();
             return trimmed.Length == 0 ? null : trimmed;
         }
 
@@ -78,7 +74,7 @@ namespace Krtuworks
         public KrtuworksAppConfig Config = new KrtuworksAppConfig();
         /// <summary>TEST or LIVE.</summary>
         public string Environment = "LIVE";
-        /// <summary>STEAM, EPIC, XBOX, PLAYSTATION, NINTENDO, IOS, ANDROID, WEB, WINDOWS, MACOS or LINUX.</summary>
+        /// <summary>The platform's name, one of <see cref="Platforms.Names"/> (STEAM, EPIC, XBOX, PLAYSTATION, NINTENDO, IOS, ANDROID, WEB, WINDOWS, MACOS, LINUX, or a platform a module registered). A name nobody registered is passed on as it is and has no platform traits.</summary>
         public string Platform = "WINDOWS";
         /// <summary>The app's own version label (`1.4.2+381`), sent with every call.</summary>
         public string Build = "";
@@ -87,6 +83,23 @@ namespace Krtuworks
         public ISecretStore? Secrets;
         public IHttpTransport? Http;
         public IPlatformServices? PlatformServices;
+        /// <summary>
+        /// The platform's own store, ad networks and game identity; nothing where the platform has none. Without the store,
+        /// purchases through a store are refused (`platform_not_supported`); without an ad bridge, no ad is shown; without the game
+        /// identity, the session opens without a platform proof. Each ad bridge speaks for one network (<see cref="IAdsBridge.Network"/>) and
+        /// shows the placements the server gives to that network.
+        /// </summary>
+        public IMobileStoreBridge? StoreBridge;
+        public IReadOnlyList<IAdsBridge> AdsBridges = Array.Empty<IAdsBridge>();
+        public IPlatformIdentityBridge? IdentityBridge;
+        /// <summary>The platform's device proof (iOS, Android); without it, <see cref="StudioServer.LicenceProofAsync"/> answers `licence_proof_unavailable` there.</summary>
+        public IDeviceProofBridge? DeviceProofBridge;
+        /// <summary>
+        /// With an identity bridge, a launch with nobody signed in (and no player who signed out on purpose since their last sign-in) tries <see cref="KrtuworksClient.SignInWithPlatformAsync"/> once,
+        /// quietly: a player whose Game Center or Play Games account is linked to a Krtuworks ID is signed in as that account; any other
+        /// answer leaves the launch as it was. Default true.
+        /// </summary>
+        public bool AutoPlatformSignIn = true;
         public DeviceInfo? Device;
         /// <summary>The player's language tag (`tr`, `pt-BR`).</summary>
         public string? Locale;
@@ -147,6 +160,13 @@ namespace Krtuworks
     public interface IPlatformTicketCancel
     {
         void CancelWebApiTicket(string ticket);
+    }
+
+    /// <summary>A platform that gives a ticket for the game's own server to check the player's licence with (Steam: <c>GetAuthTicketForWebApi("krtuworks-licence")</c>, hex).</summary>
+    public interface IPlatformLicenceTickets
+    {
+        /// <summary>A new ticket, single use and never the sign-in one; null when the platform gave none.</summary>
+        System.Threading.Tasks.Task<string?> GetLicenceTicketAsync();
     }
 
     /// <summary>
@@ -276,7 +296,7 @@ namespace Krtuworks.Internal
         internal bool FirstLaunchOnline;
         internal Func<TimeSpan, System.Threading.CancellationToken, System.Threading.Tasks.Task> Delay = System.Threading.Tasks.Task.Delay;
         internal Func<long> WallClockMs = () => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        internal long PendingFillMaxAgeMs = Economy.PendingFillMaxAgeMs;
+        internal long PendingFillMaxAgeMs = EconomyFillStore.PendingFillMaxAgeMs;
         internal bool CaptureCrashes;
         internal bool HangWatch;
         internal ICrashCapture? CrashCapture;
@@ -284,6 +304,9 @@ namespace Krtuworks.Internal
 
         /// <summary>The app is a game (type GAME): levels, deaths and the platform's services are used.</summary>
         internal bool Game => Type == "GAME";
+
+        /// <summary>What the platform's name means to the SDK.</summary>
+        internal PlatformDescriptor Traits = PlatformDescriptor.Unknown("");
 
         internal const string DevResource = "https://dev.krtuworks.com";
         internal const string PlayerScope = "openid offline_access profile app:player";
@@ -307,6 +330,7 @@ namespace Krtuworks.Internal
                 Type = string.IsNullOrEmpty(o.Config.Type) ? "GAME" : o.Config.Type!,
                 Environment = o.Environment,
                 Platform = o.Platform,
+                Traits = Platforms.Traits(o.Platform),
                 Build = o.Build!,
                 ClientId = clientId!,
                 DeviceClientId = env?.DeviceClientId,
@@ -320,7 +344,7 @@ namespace Krtuworks.Internal
                 FirstLaunchOnline = string.Equals(o.Config.FirstLaunch, "online", StringComparison.OrdinalIgnoreCase),
                 Delay = o.Delay ?? System.Threading.Tasks.Task.Delay,
                 WallClockMs = o.WallClockMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()),
-                PendingFillMaxAgeMs = o.PendingFillMaxAgeMs ?? Economy.PendingFillMaxAgeMs,
+                PendingFillMaxAgeMs = o.PendingFillMaxAgeMs ?? EconomyFillStore.PendingFillMaxAgeMs,
                 CaptureCrashes = o.CaptureCrashes,
                 HangWatch = o.HangWatch,
                 CrashCapture = o.CrashCapture,
@@ -332,18 +356,7 @@ namespace Krtuworks.Internal
     internal static class Modules
     {
         /// <summary>Which module a ready-made event family belongs to; any other type is the app's own.</summary>
-        internal static readonly Dictionary<string, string> FamilyModule = new Dictionary<string, string>
-        {
-            ["screen_view"] = "ui", ["button"] = "ui", ["tutorial"] = "ui",
-            ["progression"] = "progression",
-            ["death"] = "combat", ["damage"] = "combat",
-            ["position_sample"] = "positions",
-            ["economy"] = "economy", ["balance"] = "economy",
-            ["item"] = "items", ["interaction"] = "items",
-            ["performance"] = "performance",
-            ["settings"] = "settings",
-            ["error"] = "errors",
-        };
+        internal static readonly Dictionary<string, string> FamilyModule = ContractData.FamilyModule;
 
         internal static string Of(string type) => FamilyModule.TryGetValue(type, out var m) ? m : "customEvents";
     }

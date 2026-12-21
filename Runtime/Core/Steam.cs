@@ -113,7 +113,7 @@ namespace Krtuworks
     /// the Steam Cloud files, the player's own row of a Steam leaderboard (read only), Steam rich presence, the Steam client's own ownership answer for a DLC
     /// and the overlay's answers to real-money purchases (<see cref="IPlatformPurchases"/>).
     /// </summary>
-    public sealed class SteamAchievementSync : IPlatformServices, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel, IPlatformPurchases
+    public sealed class SteamAchievementSync : IPlatformServices, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel, IPlatformLicenceTickets, IPlatformPurchases
     {
         /// <summary>A purchase answer is kept this long, and this many at most (the oldest goes first).</summary>
         internal const long AuthorizationKeptMs = 15 * 60 * 1000;
@@ -125,6 +125,8 @@ namespace Krtuworks
         readonly Dictionary<ulong, TaskCompletionSource<bool>> awaited = new Dictionary<ulong, TaskCompletionSource<bool>>();
 
         const string TicketIdentity = "krtuworks-id";
+        /// <summary>The identity of the ticket a game's own server checks the licence with (single use, never the sign-in ticket).</summary>
+        const string LicenceIdentity = "krtuworks-licence";
 
         /// <summary>How long a ticket's answer is waited for.</summary>
         public const int DefaultTicketWaitMs = 10000;
@@ -142,11 +144,15 @@ namespace Krtuworks
             this.ticketWaitMs = ticketWaitMs;
         }
 
-        public async Task<string?> GetWebApiTicketAsync()
+        public Task<string?> GetWebApiTicketAsync() => TicketAsync(TicketIdentity);
+
+        public Task<string?> GetLicenceTicketAsync() => TicketAsync(LicenceIdentity);
+
+        async Task<string?> TicketAsync(string identity)
         {
             if (!steam.IsSteamRunning()) return null;
             var answer = new TaskCompletionSource<string?>();
-            var handle = steam.RequestWebApiTicket(TicketIdentity);
+            var handle = steam.RequestWebApiTicket(identity);
             if (handle == 0) return null;
             waiting[handle] = answer;
             var first = await Task.WhenAny(answer.Task, Task.Delay(ticketWaitMs));

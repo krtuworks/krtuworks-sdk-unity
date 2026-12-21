@@ -12,7 +12,7 @@ using NUnit.Framework;
 namespace Krtuworks.Tests
 {
     /// <summary>Bug reports from the game (krtuworks-sdk-js/test/bugs.test.ts).</summary>
-    public class BugTests
+    public partial class BugTests
     {
         const string Terms = "TERMS:v1 PRIVACY:v2";
         static readonly byte[] Png = { 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3 };
@@ -56,12 +56,12 @@ namespace Krtuworks.Tests
             }
         }
 
-        static async Task<KrtuworksClient> Started(FakeServer server, MemoryStore? store = null, JObject? config = null)
+        static async Task<KrtuworksClient> Started(FakeServer server, MemoryStore? store = null, JObject? config = null, Action<KrtuworksOptions>? extra = null)
         {
             server.GuestRoutes();
             server.ConfigRoute(config ?? new JObject());
             server.AcceptEvents(new List<JObject>());
-            var krtu = await KrtuworksClient.InitializeAsync(server.Options(store));
+            var krtu = await KrtuworksClient.InitializeAsync(server.Options(store, extra: extra));
             await krtu.RefreshConfigAsync();
             return krtu;
         }
@@ -197,9 +197,8 @@ namespace Krtuworks.Tests
             Assert.That(busy.Bugs.StoppedBy, Is.EqualTo("storage_not_ready"));
             Assert.That(server.Count("POST", "/v1/me/bug-reports"), Is.EqualTo(1));
             // The wait is in memory: the network coming back sends it now.
-            krtu.Online();
             shot = new Reply { Status = 409, Json = new JObject { ["error"] = new JObject { ["code"] = "screenshot_too_late", ["message"] = "late" } } };
-            var late = await krtu.FlushAsync();
+            var late = await krtu.OnlineAsync();
             Assert.That(server.Count("POST", "/v1/me/bug-reports"), Is.EqualTo(1), "the report is in: only its screenshot was tried again");
             Assert.That(late.Bugs.Dropped.Select(d => (d.Code, d.ScreenshotOnly)), Is.EqualTo(new[] { ("screenshot_too_late", true) }));
             Assert.That((await krtu.WaitingAsync()).BugReports, Is.EqualTo(0));
@@ -378,6 +377,37 @@ namespace Krtuworks.Tests
         }
 
         [Test]
+        public async Task AFixHandlerThatReportsABugAndWaitsForItCompletesAndTheFixIsToldOnce_ControlAFixNoOneListenedForWaitsForTheNextLook()
+        {
+            var server = new FakeServer();
+            BugRoutes(server, new Dictionary<string, Kept>());
+            var list = new List<BugReportView> { View("bug_a", "NEW") };
+            server.On("GET", "/v1/me/bug-reports", _ => FakeServer.Ok(new JObject { ["reports"] = JArray.FromObject(list), ["serverTime"] = DateTimeOffset.UtcNow.ToString("o") }));
+            var krtu = await Started(server);
+            await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+            await krtu.ReadyAsync();
+            await krtu.MyBugReportsAsync();
+            list = new List<BugReportView> { View("bug_a", "RESOLVED", "1.0.1") };
+            // No one listens: the fix is not told and is not recorded as told.
+            await krtu.MyBugReportsAsync();
+            var told = new List<string>();
+            var completed = new List<bool>();
+            krtu.BugFixed += r =>
+            {
+                told.Add(r.Id);
+                // The game's handler waits (with a limit, so a regression fails instead of hanging) for the report API on the thread that tells it.
+                completed.Add(krtu.ReportBugAsync(new BugReportInput { Category = "OTHER", Description = "Seen while told" }).Wait(8_000));
+            };
+            var look = krtu.MyBugReportsAsync();
+            Assert.That(await Task.WhenAny(look, Task.Delay(10_000)), Is.SameAs(look), "a handler that waits for the report API must not wait on the look's own section");
+            await look;
+            await krtu.MyBugReportsAsync();
+            Assert.That(told, Is.EqualTo(new[] { "bug_a" }), "told once, at the first look someone listened");
+            Assert.That(completed, Is.EqualTo(new[] { true }), "the report the handler waited for was made");
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
         public async Task APlayersFixIsToldOnceNeverToNoOne_ADeviceThatOnlyReadsThemTellsNothingAtFirst()
         {
             var server = new FakeServer();
@@ -528,5 +558,35 @@ namespace Krtuworks.Tests
                 await krtu.ShutdownAsync();
             }
         }
+        [Test]
+        public async Task AReportTheServerRefusesWithAnErrorOfItsOwnDoesNotBlockTheOnesBehindIt_AndIsGivenUpOnlyAfterTheServerKeptTakingOthers_ControlADownServerGivesNothingUp()
+        {
+            var server = new FakeServer();
+            var reports = new Dictionary<string, Kept>();
+            BugRoutes(server, reports);
+            var take = server.RouteFor("POST", "/v1/me/bug-reports");
+            var down = true;
+            server.OnAsync("POST", "/v1/me/bug-reports", async call => down || (string?)call.Json!["description"] == "poison"
+                ? new Reply { Status = 500, Json = new JObject { ["error"] = new JObject { ["code"] = "internal_error", ["message"] = "x" } } }
+                : await take(call));
+            var krtu = await Started(server, extra: FakeServer.NoTicks);
+            await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+            await krtu.ReadyAsync();
+            foreach (var text in new[] { "poison", "first", "second" }) await krtu.ReportBugAsync(new BugReportInput { Category = "TEXT", Description = text });
+            for (var i = 0; i < 8; i++)
+            {
+                await krtu.OnlineAsync();
+            }
+            Assert.That((await krtu.WaitingAsync()).BugReports, Is.EqualTo(3), "a server that is down: nothing given up, however often");
+            down = false;
+            var behind = await krtu.OnlineAsync();
+            Assert.That(behind.Bugs.Sent, Is.EqualTo(2), "the two behind the refused one went");
+            Assert.That((await krtu.WaitingAsync()).BugReports, Is.EqualTo(1));
+            var last = await krtu.OnlineAsync();
+            Assert.That(last.Bugs.Dropped.Select(d => d.Code), Is.EqualTo(new[] { "internal_error" }), "refused again after the server took others: given up");
+            Assert.That((await krtu.WaitingAsync()).BugReports, Is.EqualTo(0));
+            await krtu.ShutdownAsync();
+        }
+
     }
 }

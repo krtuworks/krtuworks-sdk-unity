@@ -45,8 +45,10 @@ namespace Krtuworks.Internal
         readonly Resolved opts;
         readonly Api api;
         readonly Func<string?> subject;
-        /// <summary>A Steam ticket for the session's ownership check, when the platform gives one.</summary>
+        /// <summary>A platform ticket for the session's ownership check, when the platform gives one.</summary>
         readonly Func<Task<string?>>? platformTicket;
+        /// <summary>The game identity's proof for the session open; null when it cannot be made.</summary>
+        readonly Func<Task<JObject?>>? platformProof;
         readonly Stopwatch clock = Stopwatch.StartNew();
         SessionInfo? current;
         string? clientSessionId;
@@ -83,12 +85,13 @@ namespace Krtuworks.Internal
         /// <summary>Moves on every <see cref="Close"/>: an answer that arrives after it belongs to a session nobody wants any more.</summary>
         int generation;
 
-        internal SessionKeeper(Resolved opts, Api api, Func<string?> subject, Func<Task<string?>>? platformTicket)
+        internal SessionKeeper(Resolved opts, Api api, Func<string?> subject, Func<Task<string?>>? platformTicket, Func<Task<JObject?>>? platformProof = null)
         {
             this.opts = opts;
             this.api = api;
             this.subject = subject;
             this.platformTicket = platformTicket;
+            this.platformProof = platformProof;
             activeSince = clock.ElapsedMilliseconds;
         }
 
@@ -227,7 +230,17 @@ namespace Krtuworks.Internal
             if (platformTicket != null)
             {
                 usedTicket = await platformTicket();
-                if (usedTicket != null) body["platformProof"] = new JObject { ["steamTicket"] = usedTicket };
+                if (usedTicket != null) body["platformProof"] = new JObject { [opts.Traits.Ticket!.ProofField] = usedTicket };
+            }
+            if (usedTicket == null && platformProof != null)
+            {
+                // A proof the game service could not make (the player is not signed in to it) leaves the session without one.
+                try
+                {
+                    var proof = await platformProof();
+                    if (proof != null) body["platformProof"] = proof;
+                }
+                catch (Exception) { /* the session opens without a proof */ }
             }
             Answer answer;
             try

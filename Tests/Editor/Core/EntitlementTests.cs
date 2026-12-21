@@ -1,6 +1,8 @@
 #nullable enable
+using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Krtuworks.Internal;
 using Newtonsoft.Json.Linq;
@@ -62,6 +64,16 @@ namespace Krtuworks.Tests
 
             internal async Task<KrtuworksClient> Launch(string platform = "STEAM", string? type = null)
             {
+                var krtu = await Start(platform, type);
+                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+                await krtu.ReadyAsync();
+                Krtu = krtu;
+                return krtu;
+            }
+
+            /// <summary>The client of a launch, nobody signed in by the app, its settle under way.</summary>
+            internal async Task<KrtuworksClient> Start(string platform = "STEAM", string? type = null, Action<KrtuworksOptions>? extra = null)
+            {
                 var config = FakeServer.App;
                 config.Type = type;
                 var krtu = await KrtuworksClient.InitializeAsync(Server.Options(Store, null, o =>
@@ -70,16 +82,67 @@ namespace Krtuworks.Tests
                     o.Platform = platform;
                     o.Sessions = true;
                     o.PlatformServices = Steam;
+                    extra?.Invoke(o);
                 }));
                 await krtu.RefreshConfigAsync();
-                await krtu.SignInAsGuestAsync("2000-01-01", Terms);
-                await krtu.ReadyAsync();
-                Krtu = krtu;
                 return krtu;
             }
         }
 
+        /// <summary>The game service's identity: its answer waits at the hold.</summary>
+        sealed class HeldIdentity : IPlatformIdentityBridge
+        {
+            internal readonly Hold Answer = new Hold();
+
+            public async Task<PlatformIdentityProof?> GetProofAsync(CancellationToken cancel = default)
+            {
+                await Answer.StopAsync();
+                return new PlatformIdentityProof { Provider = "STEAM", Key = "steam", Proof = new JObject { ["ticket"] = "0a0b0c0d" } };
+            }
+        }
+
         static JArray Licences() => new JArray(Item("base", "ACTIVE", false, "480"), Item("season-pass", "REVOKED", false, "482"), Item("soundtrack", "ACTIVE", false, "481"));
+
+        [Test]
+        public async Task OneReadyWaitsForTheArrivalTheLaunchsOwnGameServiceSignInStarts_ControlItReturnsWithTheLicencesHeard()
+        {
+            // The launch's settle signs in with the game service while ReadyAsync already waits: the sign-in's listener chains the arrival after
+            // that settle. The one wait completes only after that arrival, whose licence answer is held here.
+            var rig = new Rig { Stored = Licences() };
+            var licenceAnswer = new Hold();
+            var answered = 0;
+            var licences = rig.Server.RouteFor("GET", "/v1/me/entitlements");
+            rig.Server.OnAsync("GET", "/v1/me/entitlements", async call =>
+            {
+                await licenceAnswer.StopAsync();
+                Interlocked.Exchange(ref answered, 1);
+                return await licences(call);
+            });
+            var identity = new HeldIdentity();
+            var krtu = await rig.Start(extra: o =>
+            {
+                o.IdentityBridge = identity;
+                o.AutoPlatformSignIn = true;
+            });
+            Assert.That(await identity.Answer.ReachedSoon(), Is.True);
+            var readying = ReadyThen(krtu, () => Volatile.Read(ref answered) == 1);
+            identity.Answer.Release();
+            Assert.That(await licenceAnswer.ReachedSoon(), Is.True);
+            var returnedBeforeTheLicences = readying.IsCompleted;
+            licenceAnswer.Release();
+            var heardAtReturn = await readying;
+            Assert.That(returnedBeforeTheLicences, Is.False);
+            Assert.That(heardAtReturn, Is.True);
+            Assert.That(krtu.Player!.Subject, Is.EqualTo("pw_steam_dddddddddddd"));
+            Assert.That(krtu.OwnsDlc("soundtrack"), Is.True);
+            await krtu.ShutdownAsync();
+        }
+
+        static async Task<bool> ReadyThen(KrtuworksClient krtu, Func<bool> seen)
+        {
+            await krtu.ReadyAsync();
+            return seen();
+        }
 
         [Test]
         public async Task ASteamLaunchFetchesTheStoredLicences_OwnsDlcIsTrueOnlyForAnActiveOne()
@@ -91,6 +154,37 @@ namespace Krtuworks.Tests
             Assert.That(krtu.OwnsDlc("season-pass"), Is.False, "refunded");
             Assert.That(krtu.OwnsDlc("never-heard-of"), Is.False);
             Assert.That(krtu.Entitlements.Select(e => (e.Sku, e.Status, e.Checked)), Is.EqualTo(new[] { ("base", "ACTIVE", false), ("season-pass", "REVOKED", false), ("soundtrack", "ACTIVE", false) }));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ReadyWaitsForTheArrivalOfASignInWhoseNoticeWaitsBehindAnotherHandler_ControlItReturnsWithThatArrivalDone()
+        {
+            // The sign-in returns while the game's handler of an earlier notice still runs on another thread: its own notice, and the arrival that notice
+            // starts, come after that handler. ReadyAsync waits for them.
+            var rig = new Rig { Stored = Licences() };
+            rig.Server.On("POST", "/oidc/token/revocation", _ => new Reply { Status = 200 });
+            var krtu = await rig.Launch();
+            var inHandler = new ManualResetEventSlim();
+            var release = new ManualResetEventSlim();
+            krtu.IdentityChanged += change =>
+            {
+                if (change.Type != "signed_out") return;
+                inHandler.Set();
+                release.Wait(5000);
+            };
+            var signingOut = Task.Run(() => krtu.SignOutAsync());
+            var handling = inHandler.Wait(5000);
+            await krtu.SignInAsGuestAsync("2000-01-01", Terms);
+            var readying = krtu.ReadyAsync();
+            var waited = await Task.WhenAny(readying, Task.Delay(300)) != readying;
+            release.Set();
+            await readying;
+            await signingOut;
+            Assert.That(handling, Is.True);
+            Assert.That(waited, Is.True, "ready waits for the sign-in notice held behind the handler");
+            Assert.That(rig.Server.Count("GET", "/v1/me/entitlements"), Is.EqualTo(2), "the arrival that notice started is done when ready returns");
+            Assert.That(krtu.OwnsDlc("soundtrack"), Is.True);
             await krtu.ShutdownAsync();
         }
 

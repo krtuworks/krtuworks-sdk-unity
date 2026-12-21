@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
+using UnityEngine.Rendering;
 using UnityEngine.Scripting;
 
 namespace Krtuworks.Unity
@@ -114,6 +115,7 @@ namespace Krtuworks.Unity
             Application.deepLinkActivated -= MobileSignIn.DeepLink;
             Application.lowMemory -= OnLowMemory;
             KrtuworksCrashHooks.Uninstall();
+            KrtuworksAvatars.Clear();
         }
 
         void OnLowMemory() => client?.NoteLowMemory();
@@ -188,44 +190,90 @@ namespace Krtuworks.Unity
         static IEnumerator TakeShot(Shot shot)
         {
             yield return new WaitForEndOfFrame();
-            byte[]? picture = null;
+            if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null)
+            {
+                shot.Done.TrySetResult(null);
+                yield break;
+            }
+            RenderTexture? small = null;
+            Texture2D? picture = null;
+            byte[]? jpeg = null;
             Exception? failure = null;
-            try { picture = Render(shot.Edge, shot.Quality); }
+            try
+            {
+                small = Shrunk(shot.Edge);
+                if (!SystemInfo.supportsAsyncGPUReadback) jpeg = Encode(ref picture, small, shot.Quality);
+            }
             catch (Exception e) { failure = e; }
+            if (failure == null && jpeg == null && small != null)
+            {
+                // The GPU copies the small picture back while the game goes on drawing: the frames that pass are not held up for it.
+                var request = AsyncGPUReadback.Request(small, 0, TextureFormat.RGBA32);
+                while (!request.done) yield return null;
+                try
+                {
+                    if (request.hasError) jpeg = Encode(ref picture, small, shot.Quality);
+                    else
+                    {
+                        picture = new Texture2D(small.width, small.height, TextureFormat.RGBA32, false);
+                        picture.LoadRawTextureData(request.GetData<byte>());
+                        picture.Apply(false);
+                        jpeg = picture.EncodeToJPG(shot.Quality);
+                    }
+                }
+                catch (Exception e) { failure = e; }
+            }
+            if (small != null) RenderTexture.ReleaseTemporary(small);
+            if (picture != null) Destroy(picture);
             if (failure != null) shot.Done.TrySetException(failure);
-            else shot.Done.TrySetResult(picture);
+            else shot.Done.TrySetResult(jpeg);
         }
 
-        /// <summary>The shown frame, scaled down on the GPU so that its longest side is at most `edge`; null where nothing is drawn (batch mode).</summary>
-        static byte[]? Render(int edge, int quality)
+        /// <summary>
+        /// The shown frame copied on the GPU into a texture whose longest side is at most `edge` (the engine's capture goes into a temporary full-size
+        /// texture and is scaled down from it). The caller releases the result.
+        /// </summary>
+        static RenderTexture Shrunk(int edge)
         {
-            if (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Null) return null;
-            Texture2D? shot = null;
-            Texture2D? small = null;
-            RenderTexture? target = null;
+            var width = Screen.width;
+            var height = Screen.height;
+            var scale = Math.Min(1.0, (double)edge / Math.Max(width, height));
+            var small = RenderTexture.GetTemporary(Math.Max(1, (int)Math.Round(width * scale)), Math.Max(1, (int)Math.Round(height * scale)), 0, RenderTextureFormat.ARGB32);
+            var full = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32);
+            try
+            {
+                ScreenCapture.CaptureScreenshotIntoRenderTexture(full);
+                // Where textures start at the top, the capture is upside down.
+                if (SystemInfo.graphicsUVStartsAtTop) Graphics.Blit(full, small, new Vector2(1, -1), new Vector2(0, 1));
+                else Graphics.Blit(full, small);
+            }
+            catch (Exception)
+            {
+                RenderTexture.ReleaseTemporary(small);
+                throw;
+            }
+            finally
+            {
+                RenderTexture.ReleaseTemporary(full);
+            }
+            return small;
+        }
+
+        /// <summary>Where the GPU cannot give a texture back without a stop, or an asynchronous read failed: the small texture is read at once (a small one only).</summary>
+        static byte[] Encode(ref Texture2D? picture, RenderTexture small, int quality)
+        {
             var previous = RenderTexture.active;
             try
             {
-                shot = ScreenCapture.CaptureScreenshotAsTexture();
-                var longest = Math.Max(shot.width, shot.height);
-                if (longest <= edge) return shot.EncodeToJPG(quality);
-                var scale = (double)edge / longest;
-                var w = Math.Max(1, (int)Math.Round(shot.width * scale));
-                var h = Math.Max(1, (int)Math.Round(shot.height * scale));
-                target = RenderTexture.GetTemporary(w, h, 0);
-                Graphics.Blit(shot, target);
-                RenderTexture.active = target;
-                small = new Texture2D(w, h, TextureFormat.RGB24, false);
-                small.ReadPixels(new Rect(0, 0, w, h), 0, 0);
-                small.Apply(false);
-                return small.EncodeToJPG(quality);
+                RenderTexture.active = small;
+                picture = new Texture2D(small.width, small.height, TextureFormat.RGB24, false);
+                picture.ReadPixels(new Rect(0, 0, small.width, small.height), 0, 0);
+                picture.Apply(false);
+                return picture.EncodeToJPG(quality);
             }
             finally
             {
                 RenderTexture.active = previous;
-                if (target != null) RenderTexture.ReleaseTemporary(target);
-                if (shot != null) Destroy(shot);
-                if (small != null) Destroy(small);
             }
         }
 

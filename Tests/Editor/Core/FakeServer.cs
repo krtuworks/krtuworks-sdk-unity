@@ -49,6 +49,12 @@ namespace Krtuworks.Tests
             get { lock (calls) return calls.ToList(); }
         }
 
+        /// <summary>
+        /// Holds the SDK's own one-second tick: a test that counts what one explicit flush sends must not share the queue with the
+        /// background flush the tick starts once something queued is due (a slow machine reaches that point mid-test).
+        /// </summary>
+        internal static void NoTicks(KrtuworksOptions o) => o.Delay = (wait, stop) => wait == TimeSpan.FromSeconds(1) ? System.Threading.Tasks.Task.Delay(System.Threading.Timeout.Infinite, stop) : System.Threading.Tasks.Task.Delay(wait, stop);
+
         internal FakeServer On(string method, string path, Func<FakeCall, Reply> handler)
         {
             lock (routes) routes[$"{method} {path}"] = call => Task.FromResult(handler(call));
@@ -210,6 +216,7 @@ namespace Krtuworks.Tests
                     var (_, payload, ok) = VerifyProof(call.Field("assertion")!);
                     if (!ok) return OAuthError("invalid_grant", "The device key proof was refused: signature.");
                     var thumbprint = (string)payload["key_thumbprint"]!;
+                    var made = false;
                     lock (known)
                     {
                         if (!known.Contains(thumbprint))
@@ -217,9 +224,12 @@ namespace Krtuworks.Tests
                             if (call.Field("birth_date") == null) return OAuthError("invalid_birth_date", "Enter a valid date of birth.");
                             if (call.Field("accepted_terms") != "TERMS:v1 PRIVACY:v2") return OAuthError("terms_required", "Accept the current terms: TERMS:v2 PRIVACY:v1.");
                             known.Add(thumbprint);
+                            made = true;
                         }
                     }
-                    return Ok(TokenAnswer(sub));
+                    var answer = TokenAnswer(sub);
+                    answer["created"] = made;
+                    return Ok(answer);
                 }
                 if (grant == "refresh_token") return Ok(TokenAnswer(sub));
                 return OAuthError("unsupported_grant_type", "");
@@ -274,5 +284,23 @@ namespace Krtuworks.Tests
                 });
             });
         }
+    }
+
+    /// <summary>A sync point callers stop at: <see cref="Reached"/> completes when the first one arrives, every one goes on once the test calls <see cref="Release"/>.</summary>
+    internal sealed class Hold
+    {
+        readonly TaskCompletionSource<bool> reached = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        readonly TaskCompletionSource<bool> released = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal async Task StopAsync()
+        {
+            reached.TrySetResult(true);
+            await released.Task;
+        }
+
+        /// <summary>True once a caller arrived (at most 10 s).</summary>
+        internal async Task<bool> ReachedSoon() => await Task.WhenAny(reached.Task, Task.Delay(TimeSpan.FromSeconds(10))) == reached.Task;
+
+        internal void Release() => released.TrySetResult(true);
     }
 }

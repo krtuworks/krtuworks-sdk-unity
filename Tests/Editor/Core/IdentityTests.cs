@@ -410,7 +410,7 @@ namespace Krtuworks.Tests
             var player = await identity.FinishDeviceLinkAsync(new DeviceLink
             {
                 UserCode = link.UserCode, VerificationUri = link.VerificationUri, VerificationUriComplete = link.VerificationUriComplete,
-                ExpiresIn = 600, Interval = 1, DeviceCode = "dc-1",
+                ExpiresIn = 600, Interval = 1, DeviceCode = "dc-1", Epoch = link.Epoch,
             }, CancellationToken.None);
             Assert.That(player.Subject, Is.EqualTo("pw_console_aaaaaaaa"));
             Assert.That(player.Username, Is.EqualTo("player_one"));

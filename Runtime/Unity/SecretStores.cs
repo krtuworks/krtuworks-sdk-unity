@@ -23,22 +23,29 @@ namespace Krtuworks.Unity
             {
                 case RuntimePlatform.WindowsPlayer:
                 case RuntimePlatform.WindowsEditor:
-                    return new SealedFileStore(Path.Combine(root, "secrets"), new DpapiMasterKey(Path.Combine(root, "secrets.key"), appId));
+                    return Desktop(root, new DpapiMasterKey(Path.Combine(root, "secrets.key"), appId));
                 case RuntimePlatform.OSXPlayer:
                 case RuntimePlatform.OSXEditor:
-                    return new SealedFileStore(Path.Combine(root, "secrets"), new MacKeychainMasterKey(appId));
+                    return Desktop(root, new MacKeychainMasterKey(appId));
                 case RuntimePlatform.IPhonePlayer:
                     return new IosKeychainStore(appId);
                 case RuntimePlatform.Android:
                     var noBackup = Path.Combine(AndroidNoBackupDir(), "krtuworks");
-                    // On the main thread: the Keystore is reached through JNI, which other threads must attach to first.
-                    return new SealedFileStore(Path.Combine(noBackup, "secrets"), new AndroidKeystoreMasterKey(Path.Combine(noBackup, "secrets.key")), offThread: false);
+                    // On the main thread: the Keystore is reached through JNI, which other threads must attach to first. The phone runs one instance of the app.
+                    return new SealedFileStore(Path.Combine(noBackup, "secrets"), new AndroidKeystoreMasterKey(Path.Combine(noBackup, "secrets.key")), ProcessScope.Single, offThread: false);
                 case RuntimePlatform.WebGLPlayer:
                     return new BrowserSecretStore(Path.Combine(root, "secrets"));
                 default:
                     // Linux and Steam Deck: one way for desktop and game mode alike.
-                    return new SealedFileStore(Path.Combine(root, "secrets"), new MachineBoundMasterKey(appId, Path.Combine(root, "secrets.key")));
+                    return Desktop(root, new MachineBoundMasterKey(appId, Path.Combine(root, "secrets.key")));
             }
+        }
+
+        /// <summary>A desktop can start the game twice: the copies share the secret files and take turns through a lock file beside them.</summary>
+        static ISecretStore Desktop(string root, IMasterKey master)
+        {
+            var directory = Path.Combine(root, "secrets");
+            return new SealedFileStore(directory, master, ProcessScope.SharedFolder(directory));
         }
 
         /// <summary>Context.getNoBackupFilesDir(): never in Auto Backup or a device-to-device transfer.</summary>
@@ -54,7 +61,8 @@ namespace Krtuworks.Unity
     /// <summary>WebGL: the page's own storage (there is no keystore on the web; the JS SDK keeps a non-extractable key instead).</summary>
     public sealed class BrowserSecretStore : FileStore, ISecretStore
     {
-        public BrowserSecretStore(string directory) : base(directory, offThread: false) { }
+        /// <summary>The page's tabs share the storage: they take turns through the browser's Web Locks, under the name the JS package uses.</summary>
+        public BrowserSecretStore(string directory) : base(directory, offThread: false, new WebLocksScope()) { }
     }
 
     /// <summary>
@@ -80,9 +88,12 @@ namespace Krtuworks.Unity
     }
 
     /// <summary>iOS: each secret a Keychain item, accessible after the first unlock, this device only (Plugins/iOS/KrtuworksKeychain.mm).</summary>
-    public sealed class IosKeychainStore : ISecretStore
+    public sealed class IosKeychainStore : ISecretStore, IProcessScoped
     {
         readonly string service;
+
+        /// <summary>The phone runs one instance of the app.</summary>
+        public ProcessScope ProcessScope => ProcessScope.Single;
 
         public IosKeychainStore(string appId)
         {

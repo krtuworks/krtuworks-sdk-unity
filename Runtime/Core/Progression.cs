@@ -33,7 +33,7 @@ namespace Krtuworks.Internal
     /// (per level and player, kept across launches), the attempt's wall and active seconds and its deaths. An
     /// attempt still open when the app goes away is told as a quit.
     /// </summary>
-    internal sealed class ProgressionTracker
+    internal sealed class ProgressionTracker : PlayerData
     {
         sealed class Attempt
         {
@@ -62,7 +62,11 @@ namespace Krtuworks.Internal
             this.emit = emit;
         }
 
-        string Key => $"krtu:{clientId}:levels:{owner()}";
+        string Key => KeyOf(owner());
+        string KeyOf(string who) => $"krtu:{clientId}:levels:{who}";
+
+        /// <summary>The account is gone: the levels counted for it go.</summary>
+        internal override Task DeleteAsync(string who) => store.DeleteAsync(KeyOf(who));
         static string RefOf(LevelRef level) => string.Join("\u0000", level.World ?? "", level.Level, level.Part ?? "");
 
         static JObject Place(LevelRef level)
@@ -97,7 +101,7 @@ namespace Krtuworks.Internal
             if (current == null) return;
             var now = owner();
             if (current.Owner == now) return;
-            if (current.Owner == EventQueue.Anon) current.Owner = now;
+            if (current.Owner == PlayerData.Anonymous) current.Owner = now;
             else current = null;
         }
 
@@ -105,11 +109,17 @@ namespace Krtuworks.Internal
         {
             DropOtherPlayersAttempt();
             if (current != null) Finish("quit", null);
-            var counts = await Json.Get<Dictionary<string, int>>(store, Key) ?? new Dictionary<string, int>();
+            var key = Key;
             var reference = RefOf(level);
-            counts[reference] = (counts.TryGetValue(reference, out var n) ? n : 0) + 1;
-            await Json.Put(store, Key, counts);
-            current = new Attempt { Level = level, Number = counts[reference], ActiveAtStart = activeSeconds(), Owner = owner() };
+            int number;
+            // The count of attempts is read and written back under the lock of every copy of the game on this store: two copies never give one number twice.
+            using (await Locks.Take($"{key}:lock", store))
+            {
+                var counts = await Json.Get<Dictionary<string, int>>(store, key) ?? new Dictionary<string, int>();
+                number = counts[reference] = (counts.TryGetValue(reference, out var n) ? n : 0) + 1;
+                await Json.Put(store, key, counts);
+            }
+            current = new Attempt { Level = level, Number = number, ActiveAtStart = activeSeconds(), Owner = owner() };
             var data = With(Place(level), "start");
             data["attempt"] = current.Number;
             emit(data);

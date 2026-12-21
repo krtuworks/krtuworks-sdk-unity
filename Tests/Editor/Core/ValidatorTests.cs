@@ -126,19 +126,31 @@ namespace Krtuworks.Tests
         {
             Assert.That(KrtuworksValidator.PlatformProblems("WINDOWS", false), Is.Empty);
             Assert.That(KrtuworksValidator.PlatformProblems("STEAM", true), Is.Empty);
-            Assert.That(KrtuworksValidator.PlatformProblems("STEAM", false).Single(), Does.StartWith("STEAM needs the Steamworks services"));
+            Assert.That(KrtuworksValidator.PlatformProblems("STEAM", false).Single(), Does.StartWith("STEAM needs its platform services"));
             Assert.That(KrtuworksValidator.PlatformProblems("SWITCH", false).Single(), Does.StartWith("platform is one of"));
+        }
+
+        [Test]
+        public void EveryCheckOfTheReportIsRunByExactlyOneEntry_AStepWithNoTitleOrADuplicateKeyIsCaught()
+        {
+            var listed = ValidatorChecks.Titles.Select(t => t.Key).ToList();
+            var setup = new[] { "config", "build", "platform" };
+            var run = ValidatorChecks.Run.ToList();
+            Assert.That(run, Is.Unique);
+            Assert.That(run[0], Is.EqualTo("sign_in"), "the sign-in comes first");
+            Assert.That(run.Concat(setup), Is.EquivalentTo(listed), "no title without a check, no check without a title");
+            Assert.That(ValidatorSteps.All.Select(s => s.Key), Is.EqualTo(new[] { "session", "events", "cloud_save", "progress", "bug_report", "crash_report", "remote_config" }), "the read of the config that counts for the report runs last");
         }
 
         [Test]
         public void ASendCountsWhenItWentOrLeftThisDeviceUnrefused_OtherwiseWhy()
         {
-            Assert.That(KrtuworksValidator.SentOrWhy(1, 0, null), Is.Null);
-            Assert.That(KrtuworksValidator.SentOrWhy(1, 2, "network_error"), Is.Null, "this send went, later ones may wait");
-            Assert.That(KrtuworksValidator.SentOrWhy(0, 0, null), Is.Null, "the game's own SDK on the same store took it");
-            Assert.That(KrtuworksValidator.SentOrWhy(0, 1, "network_error"), Is.EqualTo("network_error"));
-            Assert.That(KrtuworksValidator.SentOrWhy(0, 1, null), Is.EqualTo("not sent"));
-            Assert.That(KrtuworksValidator.SentOrWhy(0, 0, "switched_off"), Is.EqualTo("switched_off"));
+            Assert.That(ValidatorChecks.SentOrWhy(1, 0, null), Is.Null);
+            Assert.That(ValidatorChecks.SentOrWhy(1, 2, "network_error"), Is.Null, "this send went, later ones may wait");
+            Assert.That(ValidatorChecks.SentOrWhy(0, 0, null), Is.Null, "the game's own SDK on the same store took it");
+            Assert.That(ValidatorChecks.SentOrWhy(0, 1, "network_error"), Is.EqualTo("network_error"));
+            Assert.That(ValidatorChecks.SentOrWhy(0, 1, null), Is.EqualTo("not sent"));
+            Assert.That(ValidatorChecks.SentOrWhy(0, 0, "switched_off"), Is.EqualTo("switched_off"));
         }
 
         [Test]
@@ -276,6 +288,77 @@ namespace Krtuworks.Tests
             Assert.That(s["sign_in"], Is.EqualTo("FAILED"));
             foreach (var key in new[] { "session", "events", "remote_config", "cloud_save", "progress", "bug_report", "crash_report" }) Assert.That(s[key], Is.EqualTo("SKIPPED"), key);
             Assert.That(server.Count("POST", "/v1/sessions"), Is.EqualTo(0));
+        }
+
+        static Reply Refusal(int status, string code) => new Reply { Status = status, Json = new JObject { ["error"] = new JObject { ["code"] = code, ["message"] = code } } };
+
+        [Test]
+        public async Task AnEventTheServerRefusesFailsItsCheckWithTheCode_StatisticsOffFailsItWithoutAsking_ControlWithBothOnItPasses()
+        {
+            var server = new FakeServer();
+            Routes(server);
+            server.On("POST", "/v1/events", call =>
+            {
+                var events = (JArray)call.Json!["events"]!;
+                return FakeServer.Ok(new JObject
+                {
+                    ["batchId"] = call.Json!["batchId"], ["accepted"] = new JArray(), ["duplicate"] = new JArray(), ["retry"] = new JArray(), ["telemetry"] = true,
+                    ["rejected"] = new JArray(events.Select(e => new JObject { ["id"] = e["id"], ["code"] = "type_not_allowed" })),
+                });
+            });
+            var refused = await KrtuworksValidator.ValidateAsync(Options(server));
+            var events = refused.Checks.Single(c => c.Key == "events");
+            Assert.That((events.Status, events.Detail), Is.EqualTo(("FAILED", "type_not_allowed")));
+
+            var off = new FakeServer();
+            Routes(off);
+            off.On("GET", "/v1/me/telemetry-opt-out", _ => FakeServer.Ok(new JObject { ["optedOut"] = true, ["updatedAt"] = Clock.IsoNow() }));
+            var silent = await KrtuworksValidator.ValidateAsync(Options(off));
+            Assert.That(silent.Checks.Single(c => c.Key == "events").Detail, Does.StartWith("The event was not kept"));
+            Assert.That(off.Calls.Count(c => c.Path == "/v1/events"), Is.Zero, "nothing was sent for it");
+        }
+
+        [Test]
+        public async Task EveryTelemetryModuleOffSkipsTheEvents_ANamedSlotThatIsNotThereFails_NoSlotAtAllSkips_NoAchievementSkips()
+        {
+            var server = new FakeServer();
+            var modules = new JObject();
+            foreach (var m in new[] { "ui", "performance", "settings", "errors", "economy", "items", "progression", "combat" }) modules[m] = false;
+            Routes(server, new ServerState { ModuleConfig = new JObject { ["modules"] = modules } });
+            var named = await KrtuworksValidator.ValidateAsync(Options(server), saveSlot: "nope");
+            var s = named.Checks.ToDictionary(c => c.Key);
+            Assert.That(s["events"].Status, Is.EqualTo("SKIPPED"));
+            Assert.That((s["cloud_save"].Status, s["cloud_save"].Detail), Is.EqualTo(("FAILED", "The app has no slot nope in TEST.")));
+            Assert.That(server.Count("POST", "/v1/events"), Is.Zero);
+
+            var bare = new FakeServer();
+            Routes(bare);
+            bare.On("GET", "/v1/apps/buried/files", _ => FakeServer.Ok(new JObject { ["slots"] = new JArray(), ["limits"] = new JObject() }));
+            bare.On("GET", "/v1/me/progress", _ => FakeServer.Ok(new JObject { ["locale"] = null, ["stats"] = new JArray(), ["achievements"] = new JArray() }));
+            var none = (await KrtuworksValidator.ValidateAsync(Options(bare))).Checks.ToDictionary(c => c.Key);
+            Assert.That((none["cloud_save"].Status, none["cloud_save"].Detail), Is.EqualTo(("SKIPPED", "The app has no save slot in TEST.")));
+            Assert.That((none["progress"].Status, none["progress"].Detail), Is.EqualTo(("SKIPPED", "The app has no achievement in TEST.")));
+        }
+
+        [Test]
+        public async Task AProgressOperationABugReportAndACrashTheServerRefusesEachFailTheirCheckWithTheCode()
+        {
+            var server = new FakeServer();
+            Routes(server);
+            server.On("POST", "/v1/me/progress", call =>
+            {
+                var ops = ((JArray)call.Json!["ops"]!).Cast<JObject>().ToList();
+                return FakeServer.Ok(new JObject { ["results"] = new JArray(ops.Select(o => new JObject { ["opId"] = o["opId"], ["status"] = "rejected", ["code"] = "achievement_retired" })) });
+            });
+            server.On("POST", "/v1/me/bug-reports", _ => Refusal(400, "invalid_report"));
+            server.On("POST", "/v1/me/crashes", _ => Refusal(400, "invalid_crash"));
+            var report = await KrtuworksValidator.ValidateAsync(Options(server));
+            Assert.That(report.Ok, Is.False);
+            var s = report.Checks.ToDictionary(c => c.Key);
+            Assert.That((s["progress"].Status, s["progress"].Detail), Is.EqualTo(("FAILED", "achievement_retired")));
+            Assert.That((s["bug_report"].Status, s["bug_report"].Detail), Is.EqualTo(("FAILED", "invalid_report")));
+            Assert.That((s["crash_report"].Status, s["crash_report"].Detail), Is.EqualTo(("FAILED", "invalid_crash")));
+            Assert.That((s["session"].Status, s["events"].Status, s["cloud_save"].Status), Is.EqualTo(("PASSED", "PASSED", "PASSED")), "control: the checks the server did not refuse passed");
         }
     }
 }

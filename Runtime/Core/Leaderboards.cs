@@ -30,6 +30,20 @@ namespace Krtuworks
         [JsonProperty("rank")] public int? Rank;
         /// <summary>How many rows the board has.</summary>
         [JsonProperty("entries")] public int Entries;
+        /// <summary>Set on a board that starts over: how often, the season track, the all-time board every score also goes to and the period it is in now; null on a board that never does.</summary>
+        [JsonProperty("reset")] public LeaderboardReset? Reset;
+    }
+
+    /// <summary>How a leaderboard starts over.</summary>
+    public sealed class LeaderboardReset
+    {
+        /// <summary>`DAILY`, `WEEKLY`, `MONTHLY` or `SEASON`.</summary>
+        [JsonProperty("kind")] public string Kind = "";
+        [JsonProperty("track")] public string? Track;
+        /// <summary>The board that does not reset and holds every score of this one for good.</summary>
+        [JsonProperty("allTimeKey")] public string AllTimeKey = "";
+        /// <summary>The period the board is in now (`2026-12-07`, `2026-W50`, `2026-12` or a season's key); null between two seasons.</summary>
+        [JsonProperty("period")] public string? Period;
     }
 
     /// <summary>A row of a leaderboard.</summary>
@@ -45,9 +59,11 @@ namespace Krtuworks
         [JsonProperty("updatedAt")] public string UpdatedAt = "";
         /// <summary>This row is the signed-in player's.</summary>
         [JsonProperty("you")] public bool You;
+        /// <summary>Only in a finished period: the player's account was deleted (<c>Name</c> and <c>Subject</c> are null).</summary>
+        [JsonProperty("deleted")] public bool Deleted;
 
-        /// <summary>The name to show: the username, or "Player" when there is none.</summary>
-        public string DisplayName => Name ?? "Player";
+        /// <summary>The name to show: the username, "Player" when there is none, "Deleted player" for a deleted account.</summary>
+        public string DisplayName => Deleted ? "Deleted player" : Name ?? "Player";
     }
 
     /// <summary>A page of a leaderboard (<c>GET /v1/leaderboards/{key}/entries</c>).</summary>
@@ -61,6 +77,41 @@ namespace Krtuworks
         /// <summary>How many rows the board has.</summary>
         [JsonProperty("total")] public int Total;
         [JsonProperty("entries")] public List<LeaderboardEntry> Entries = new List<LeaderboardEntry>();
+        /// <summary>Set on a board that starts over.</summary>
+        [JsonProperty("resetKind")] public string? ResetKind;
+        [JsonProperty("allTimeKey")] public string? AllTimeKey;
+        /// <summary>The period the rows belong to (null between two seasons, and on a board that never starts over).</summary>
+        [JsonProperty("period")] public string? Period;
+        /// <summary>Only for a finished period: when it started and ended, and how many rows the board held (the first 1000 are kept).</summary>
+        [JsonProperty("startsAt")] public string? StartsAt;
+        [JsonProperty("endsAt")] public string? EndsAt;
+        [JsonProperty("periodEntries")] public int? PeriodEntries;
+    }
+
+    /// <summary>A finished period of a leaderboard that starts over.</summary>
+    public sealed class LeaderboardPeriod
+    {
+        /// <summary>The key to pass as <c>period</c>.</summary>
+        [JsonProperty("period")] public string Period = "";
+        [JsonProperty("startsAt")] public string StartsAt = "";
+        [JsonProperty("endsAt")] public string EndsAt = "";
+        /// <summary>Rows the board held when the period ended.</summary>
+        [JsonProperty("entries")] public int Entries;
+        /// <summary>Rows kept (the first 1000).</summary>
+        [JsonProperty("archived")] public int Archived;
+    }
+
+    /// <summary>The finished periods of a board (<c>GET /v1/leaderboards/{key}/periods</c>), the latest first.</summary>
+    public sealed class LeaderboardPeriods
+    {
+        [JsonProperty("key")] public string Key = "";
+        /// <summary>`NONE` for a board that never starts over (it has no periods).</summary>
+        [JsonProperty("resetKind")] public string ResetKind = "NONE";
+        [JsonProperty("allTimeKey")] public string? AllTimeKey;
+        /// <summary>The period the board is in now; null between two seasons.</summary>
+        [JsonProperty("current")] public string? Current;
+        [JsonProperty("total")] public int Total;
+        [JsonProperty("periods")] public List<LeaderboardPeriod> Periods = new List<LeaderboardPeriod>();
     }
 }
 
@@ -84,6 +135,12 @@ namespace Krtuworks.Internal
         }
 
         string Key(string subject, string platformAccountId) => $"krtu:{clientId}:lbImported:{subject}:{platformAccountId}";
+
+        /// <summary>The account is gone: the marks of what was imported for it go.</summary>
+        internal async Task DeleteAsync(string owner)
+        {
+            await Erasing.EachAsync(store.KeysAsync($"krtu:{clientId}:lbImported:{owner}:"), store.DeleteAsync);
+        }
 
         /// <summary>
         /// Reads, for each board that takes the platform's row in and has a name on `platformName`, the player's own row, and

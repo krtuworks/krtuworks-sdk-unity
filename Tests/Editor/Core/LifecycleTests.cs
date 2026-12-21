@@ -192,7 +192,7 @@ namespace Krtuworks.Tests
             var dir = Path.Combine(Path.GetTempPath(), "krtu-sealed-" + Guid.NewGuid().ToString("N"));
             try
             {
-                var store = new SealedFileStore(dir, new SlowKey());
+                var store = new SealedFileStore(dir, new SlowKey(), ProcessScope.Single);
                 var errors = new List<Exception>();
                 await Task.WhenAll(Enumerable.Range(0, 16).Select(i => Task.Run(async () =>
                 {
@@ -229,7 +229,7 @@ namespace Krtuworks.Tests
             await identity.SignInAsGuestAsync("2000-01-01", Terms, false);
             var api = new Api(opts, identity, server, clock);
             string? Subject() => identity.Player?.Subject;
-            var files = new Files(opts, api, shared, Subject, () => identity.Generation, () => { });
+            var files = new Files(opts, api, shared, Subject, () => identity.Generation, _ => false, () => { });
             var cloud = new CloudMirrorTests.FakeCloud();
             var mirror = new CloudMirror(cloud, files, shared, opts.ClientId, _ => { }, (_, __) => { });
 
@@ -262,7 +262,7 @@ namespace Krtuworks.Tests
             server.GuestRoutes(A);
             server.On("POST", "/oidc/token", call =>
             {
-                if (call.Field("grant_type") != Identity.SteamTicketGrant) return FakeServer.OAuthError("unsupported_grant_type", "");
+                if (call.Field("grant_type") != Platforms.Find("STEAM")!.Ticket!.GrantType) return FakeServer.OAuthError("unsupported_grant_type", "");
                 if (!knownAccount && call.Field("birth_date") == null) return FakeServer.OAuthError("invalid_birth_date", "Enter a valid date of birth.");
                 return FakeServer.Ok(FakeServer.TokenAnswer(A));
             });
@@ -279,7 +279,7 @@ namespace Krtuworks.Tests
             var (identity, steam, _) = SteamIdentity(returning, knownAccount: true);
             var player = await identity.SignInAsGuestAsync(null, null, true);
             Assert.That(player.Subject, Is.EqualTo(A));
-            Assert.That(returning.Calls.Single(c => c.Field("grant_type") == Identity.SteamTicketGrant).Field("birth_date"), Is.Null, "the server knows this Steam account: no age was sent");
+            Assert.That(returning.Calls.Single(c => c.Field("grant_type") == Platforms.Find("STEAM")!.Ticket!.GrantType).Field("birth_date"), Is.Null, "the server knows this Steam account: no age was sent");
             Assert.That(steam.Cancelled, Is.Empty, "the ticket was used");
 
             var fresh = new FakeServer();
@@ -288,7 +288,7 @@ namespace Krtuworks.Tests
             Assert.That(newSteam.Cancelled, Is.Empty, "the server read the ticket");
             var made = await newcomer.SignInAsGuestAsync("2000-01-01", Terms, true);
             Assert.That(made.Subject, Is.EqualTo(A));
-            Assert.That(fresh.Calls.Where(c => c.Field("grant_type") == Identity.SteamTicketGrant).Last().Field("birth_date"), Is.EqualTo("2000-01-01"));
+            Assert.That(fresh.Calls.Where(c => c.Field("grant_type") == Platforms.Find("STEAM")!.Ticket!.GrantType).Last().Field("birth_date"), Is.EqualTo("2000-01-01"));
         }
 
         [Test]
@@ -734,8 +734,7 @@ namespace Krtuworks.Tests
             store.Fail = false;
             await queue.PersistAsync();
             Assert.That(await queue.SizeAsync(A), Is.EqualTo(2), "written once, not twice");
-            var state = await Json.Get<EventQueueState>(store, "krtu:buried.test.native:events:" + A);
-            Assert.That(state!.Pending, Has.Count.EqualTo(2));
+            Assert.That(await EventLogTests.StoredIds(store, "krtu:buried.test.native:events:" + A), Has.Count.EqualTo(2));
         }
 
         // ── Who plays ─────────────────────────────────────────────────────────
@@ -817,7 +816,7 @@ namespace Krtuworks.Tests
         {
             foreach (var scenario in new[] { "other", "same", "anon" })
             {
-                var owner = scenario == "anon" ? EventQueue.Anon : A;
+                var owner = scenario == "anon" ? PlayerData.Anonymous : A;
                 var told = new List<JObject>();
                 var tracker = new ProgressionTracker(new MemoryStore(), "buried.test.native", () => owner, () => 0, told.Add);
                 await tracker.StartAsync(new LevelRef("cave"));
@@ -919,6 +918,9 @@ namespace Krtuworks.Tests
             var pending = ErrorScreen.From(new KrtuworksException("account_deletion_pending", "pending", 403), texts, "en");
             Assert.That((pending.Retry, pending.Message), Is.EqualTo((false, texts.Get("error.deletionPending"))));
             Assert.That(ErrorScreen.From(new KrtuworksException("network_error", "no answer"), texts, "en").Retry, Is.True);
+            var deleted = ErrorScreen.From(new KrtuworksException("account_deleted", "gone", 401), texts, "en");
+            Assert.That((deleted.Retry, deleted.Message), Is.EqualTo((false, texts.Get("error.deleted"))), "a deleted account has its own sentence");
+            Assert.That(deleted.Message, Is.Not.EqualTo(texts.Get("error.generic")), "control: not the generic one");
         }
 
         [Test]
@@ -936,6 +938,7 @@ namespace Krtuworks.Tests
                 if (screen is ErrorScreen error)
                 {
                     Assert.That(error.Retry, "the screen offers Try again");
+                    Assert.That(error.Message, Is.EqualTo(new UiTexts().Get("error.firstLaunch")), "it says the game needs a connection to start, not that the game keeps going");
                     server.Offline.Remove(ConfigPath);
                     return UiAnswer.Retry;
                 }

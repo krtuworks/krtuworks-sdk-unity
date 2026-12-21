@@ -2,6 +2,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Krtuworks.Internal;
 using Newtonsoft.Json.Linq;
@@ -195,6 +196,7 @@ namespace Krtuworks.Tests
                 {
                     o.Locale = "en";
                     o.WallClockMs = () => Now;
+                    FakeServer.NoTicks(o);
                     extra?.Invoke(o);
                 }));
                 await Krtu.SignInAsGuestAsync("2000-01-01", Terms);
@@ -1014,9 +1016,9 @@ namespace Krtuworks.Tests
             };
             await rig.Store.SetAsync(Prefix("pw_old") + (string)Entry("pw_old", 7)["entryId"]!, Entry("pw_old", 7).ToString());
             await rig.Store.SetAsync(Prefix(to) + (string)Entry(to, 8)["entryId"]!, Entry(to, 8).ToString());
-            await krtu.Announcements.MoveAsync("pw_old", to);
             rig.EventStatus[7] = "unknown";
             rig.EventStatus[8] = "unknown";
+            await krtu.Announcements.MoveAsync("pw_old", to);
             await krtu.Announcements.FlushAsync();
             var left = await rig.Store.KeysAsync(Prefix(to));
             Assert.That(left.Count, Is.EqualTo(1));
@@ -1026,6 +1028,125 @@ namespace Krtuworks.Tests
             rig.Now += Announcements.DeferredWaitMs;
             await krtu.Announcements.FlushAsync();
             Assert.That((await rig.Store.KeysAsync(Prefix(to))).Count, Is.EqualTo(0));
+            await krtu.ShutdownAsync();
+        }
+
+        const string SettingsKey = "krtu:buried.test.native:announcements-settings";
+        static string CopyKeyOf(string owner) => $"krtu:buried.test.native:announcements:{owner}";
+
+        [Test]
+        public async Task ATicketOnlyTheKeptCopyHolds_QueuesItsEvent_ControlAnIdNoCopyHoldsQueuesNothing()
+        {
+            var rig = new Rig();
+            rig.Server.Offline.Add("/v1/me/announcements/popup");
+            rig.Server.Offline.Add("/v1/me/announcements/inbox");
+            rig.Server.Offline.Add("/v1/me/announcements/events");
+            var a = await rig.Start();
+            var b = await KrtuworksClient.InitializeAsync(rig.Server.Options(rig.Store, extra: o => o.Locale = "en"));
+            await b.ReadyAsync();
+            rig.Server.Offline.Remove("/v1/me/announcements/inbox");
+            await a.Announcements.GetInboxAsync();
+            await b.Announcements.MarkSeenAsync(Id(1), AnnouncementSurfaces.Inbox);
+            Assert.That(await b.Announcements.WaitingAsync(), Is.EqualTo(1));
+            await b.Announcements.MarkSeenAsync(Id(99), AnnouncementSurfaces.Inbox);
+            Assert.That(await b.Announcements.WaitingAsync(), Is.EqualTo(1));
+            await b.ShutdownAsync();
+            await a.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task SettingsTheStoreLost_AreWrittenBackWithTheNewPieceSize()
+        {
+            var rig = new Rig { SettingsVersion = 5, OfflineDays = 3 };
+            var krtu = await rig.Start();
+            await krtu.Announcements.GetInboxAsync();
+            Assert.That((long)JObject.Parse((await rig.Store.GetAsync(SettingsKey))!)["settingsVersion"]!, Is.EqualTo(5));
+            await rig.Store.DeleteAsync(SettingsKey);
+            rig.EventsMax = 1;
+            rig.Server.Offline.Add("/v1/me/announcements/events");
+            await krtu.Announcements.MarkSeenAsync(Id(1), AnnouncementSurfaces.Inbox);
+            await krtu.Announcements.MarkSeenAsync(Id(2), AnnouncementSurfaces.Inbox);
+            rig.Server.Offline.Remove("/v1/me/announcements/events");
+            await krtu.Announcements.FlushAsync();
+            var stored = JObject.Parse((await rig.Store.GetAsync(SettingsKey))!);
+            Assert.That((int)stored["eventsMax"]!, Is.EqualTo(1));
+            Assert.That((long)stored["settingsVersion"]!, Is.EqualTo(5));
+            Assert.That((int)stored["offlineDays"]!, Is.EqualTo(3));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task AReadAnsweringModuleOffTakesTheBadgeAndEmptiesAnOpenSection_ControlBeforeItTheSectionHeldBoth()
+        {
+            var rig = new Rig();
+            var krtu = await rig.Start();
+            var inbox = await krtu.Announcements.GetInboxAsync();
+            var screen = krtu.Announcements.OpenInbox(inbox.Items);
+            Assert.That(screen.Items.Count, Is.EqualTo(2));
+            Assert.That(krtu.Announcements.UnreadCount, Is.EqualTo(2));
+            rig.ModuleOn = false;
+            Assert.That((await krtu.Announcements.GetInboxAsync()).Items, Is.Empty);
+            Assert.That(screen.Items, Is.Empty);
+            Assert.That(krtu.Announcements.UnreadCount, Is.EqualTo(0));
+            screen.Close();
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task AMergeMovesTheDeviceRecordToo_TheLaterOfTwoTimesWins_TheOldCopyGoes()
+        {
+            var rig = new Rig();
+            var krtu = await rig.Start();
+            await krtu.Announcements.GetPopupAsync();
+            var to = krtu.Player!.Subject;
+            await rig.Store.SetAsync(CopyKeyOf("pw_old"), new JObject { ["offered"] = new JObject { [Id(5)] = 1000, [Id(6)] = 50 } }.ToString());
+            await rig.Store.SetAsync(CopyKeyOf(to), new JObject { ["offered"] = new JObject { [Id(6)] = 900 } }.ToString());
+            await krtu.Announcements.MoveAsync("pw_old", to);
+            var offered = (JObject)JObject.Parse((await rig.Store.GetAsync(CopyKeyOf(to)))!)["offered"]!;
+            Assert.That((long)offered[Id(5)]!, Is.EqualTo(1000));
+            Assert.That((long)offered[Id(6)]!, Is.EqualTo(900));
+            Assert.That(await rig.Store.GetAsync(CopyKeyOf("pw_old")), Is.Null);
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task APieceTheServerRefusesIsDropped_ControlAnAnsweredOneIsSentOnce()
+        {
+            var rig = new Rig();
+            var krtu = await rig.Start();
+            await krtu.Announcements.GetInboxAsync();
+            var refuse = true;
+            var original = rig.Server.RouteFor("POST", "/v1/me/announcements/events");
+            rig.Server.OnAsync("POST", "/v1/me/announcements/events", call => refuse
+                ? Task.FromResult(new Reply { Status = 400, Json = new JObject { ["error"] = new JObject { ["code"] = "invalid_body", ["message"] = "x" } } })
+                : original(call));
+            await krtu.Announcements.MarkSeenAsync(Id(1), AnnouncementSurfaces.Inbox);
+            await krtu.Announcements.FlushAsync();
+            Assert.That(await krtu.Announcements.WaitingAsync(), Is.EqualTo(0));
+            Assert.That(rig.Events(), Is.Empty);
+            refuse = false;
+            await krtu.Announcements.MarkSeenAsync(Id(2), AnnouncementSurfaces.Inbox);
+            await krtu.Announcements.FlushAsync();
+            Assert.That(rig.Events().Select(e => (string?)e["id"]), Is.EqualTo(new[] { Id(2) }));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task TheRateLimitsWaitStopsASecondFlushWithoutARequest_ControlAfterTheWaitItSends()
+        {
+            var rig = new Rig { RateLimited = true };
+            var krtu = await rig.Start();
+            await krtu.Announcements.GetInboxAsync();
+            await krtu.Announcements.MarkSeenAsync(Id(1), AnnouncementSurfaces.Inbox);
+            var first = await krtu.Announcements.FlushAsync();
+            Assert.That(first.StoppedBy, Is.EqualTo("events_rate_limited"));
+            var calls = rig.Server.Count("POST", "/v1/me/announcements/events");
+            var second = await krtu.Announcements.FlushAsync();
+            Assert.That(second.StoppedBy, Is.EqualTo("events_rate_limited"));
+            Assert.That(rig.Server.Count("POST", "/v1/me/announcements/events"), Is.EqualTo(calls));
+            rig.Now += 31_000;
+            rig.RateLimited = false;
+            Assert.That((await krtu.Announcements.FlushAsync()).Sent, Is.EqualTo(1));
             await krtu.ShutdownAsync();
         }
 
@@ -1272,5 +1393,46 @@ namespace Krtuworks.Tests
             Assert.That(texts.Get("ann.page", ("n", "2"), ("total", "5")), Is.EqualTo("2 of 5"));
             Assert.That(new UiTexts(new Dictionary<string, string> { ["ann.empty"] = "Duyuru yok" }).Get("ann.empty"), Is.EqualTo("Duyuru yok"));
         }
+        [Test]
+        public async Task AnEventTheServerRefusesWithAnErrorOfItsOwnDoesNotBlockTheOnesBehindIt_AndIsGivenUpOnlyAfterTheServerKeptTakingOthers_ControlADownServerGivesNothingUp()
+        {
+            var rig = new Rig();
+            var krtu = await rig.Start();
+            var popup = await krtu.Announcements.GetPopupAsync();
+            rig.Server.Offline.Add("/v1/me/announcements/events");
+            var screen = krtu.Announcements.OpenWindow(popup.Pages);
+            screen.Show(Id(1));
+            screen.Show(Id(2));
+            screen.Close();
+            // The two pages seen and closed: four events, written in the background.
+            for (var i = 0; i < 500 && await krtu.Announcements.WaitingAsync() < 4; i++) await Tick(10);
+            await Tick(100);
+            rig.Server.Offline.Remove("/v1/me/announcements/events");
+            var total = await krtu.Announcements.WaitingAsync();
+            var queued = new List<string>();
+            foreach (var key in (await rig.Store.KeysAsync("krtu:buried.test.native:announcements:")).Where(k => k.Contains(":q:")))
+            {
+                var entry = JObject.Parse((await rig.Store.GetAsync(key))!);
+                queued.Add($"{entry["type"]}:{entry["id"]}");
+            }
+            Assert.That(total, Is.GreaterThanOrEqualTo(4));
+            var take = rig.Server.RouteFor("POST", "/v1/me/announcements/events");
+            var down = true;
+            rig.Server.OnAsync("POST", "/v1/me/announcements/events", async call => down || ((JArray)call.Json!["events"]!).Any(e => (string?)e["id"] == Id(1))
+                ? new Reply { Status = 500, Json = new JObject { ["error"] = new JObject { ["code"] = "internal_error", ["message"] = "x" } } }
+                : await take(call));
+            for (var i = 0; i < 14; i++) await krtu.Announcements.FlushAsync();
+            Assert.That(await krtu.Announcements.WaitingAsync(), Is.EqualTo(total), "a server that is down: nothing given up, however often");
+            down = false;
+            for (var i = 0; i < 20; i++) await krtu.Announcements.FlushAsync();
+            // A refused event is given up when the server takes another one first and then refuses it again: here is another one.
+            await krtu.Announcements.MarkSeenAsync(Id(2), AnnouncementSurfaces.Inbox);
+            for (var i = 0; i < 3; i++) await krtu.Announcements.FlushAsync();
+            Assert.That(rig.Sent.SelectMany(b => (JArray)b["events"]!).Any(), Is.True, $"the other announcement's events went; the queue held {string.Join(" ", queued)}");
+            Assert.That(rig.Sent.SelectMany(b => (JArray)b["events"]!).All(e => (string?)e["id"] != Id(1)), Is.True, "none of the refused announcement's events was taken");
+            Assert.That(await krtu.Announcements.WaitingAsync(), Is.EqualTo(0), "the refused ones were given up once the server kept taking others");
+            await krtu.ShutdownAsync();
+        }
+
     }
 }

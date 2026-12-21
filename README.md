@@ -5,7 +5,7 @@
 Install it in Package Manager with **Add package from git URL**:
 
 ```
-https://github.com/krtuworks/krtuworks-sdk-unity.git#1.0.0
+https://github.com/krtuworks/krtuworks-sdk-unity.git
 ```
 
 or from [OpenUPM](https://openupm.com): `openupm add com.krtuworks.sdk`.
@@ -21,6 +21,19 @@ await ui.EnsurePlayerAsync(); // the age screen for a new guest, then the game s
 ```
 
 Add `<krtuworks:KrtuworksSignInButton />` or `<krtuworks:KrtuworksAccountChip />` (with `xmlns:krtuworks="Krtuworks.Unity"`) to a UI document wherever the game wants them. Colours are the `--kw-*` custom properties of `.kw-root`.
+
+Phone store, ads and game identity are opt-in. Add the scripting define symbols you need (`KRTU_MOBILE_STORE`: StoreKit 2 and Play Billing; `KRTU_MOBILE_ADS`: Google Mobile Ads with the consent form; `KRTU_MOBILE_IDENTITY`: Game Center and Play Games) and pass the bridges:
+
+```csharp
+await KrtuworksUnity.InitializeAsync(new KrtuworksUnityOptions
+{
+    StoreBridge = KrtuworksMobileStore.Create(),
+    AdsBridges = KrtuworksMobileAds.Create(),
+    IdentityBridge = KrtuworksMobileIdentity.Create(),
+});
+```
+
+A feature that is off adds nothing to the build: no Java, Swift or Objective-C code, no Gradle library, no manifest or Info.plist entry. The Mobile Ads and Play Games ids go in `Assets/Resources/krtuworks-mobile.json` (a build that lacks one stops and says which); a placement's ad unit is the one set in the console, and the file's optional `interstitial`, `rewarded`, `appOpen` and `banner` units are only the fallback for a placement the console names none for. For ads on iOS, download `GoogleMobileAds.xcframework` and `UserMessagingPlatform.xcframework` from Google and put them in `KrtuworksNative/iOS` next to the `Assets` folder. Details: [partner.krtuworks.com/docs](https://partner.krtuworks.com/docs).
 
 - Documentation: [partner.krtuworks.com/docs](https://partner.krtuworks.com/docs)
 - Coding agents: [`AGENTS.md`](AGENTS.md)

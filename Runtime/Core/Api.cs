@@ -76,16 +76,22 @@ namespace Krtuworks.Internal
         /// once and the call made again; a merged or deleted account is reported to the identity, from the retried answer too; an answer that arrives
         /// after the player changed is dropped too, so it can never land in another player's state.
         /// </summary>
-        internal async Task<Answer> PlayerAsync(string path, PlayerCall call)
+        internal Task<Answer> PlayerAsync(string path, PlayerCall call) => GuardedAsync(call, token => DevRequest(path, call, token));
+
+        /// <summary>
+        /// The owner guard behind every call made with the player's access token, whoever answers it: <paramref name="build"/> makes the request from
+        /// the token in hand. The rules of <see cref="PlayerAsync"/> (owner, generation, one refresh, account ends, dropped late answers) hold for all of them.
+        /// </summary>
+        internal async Task<Answer> GuardedAsync(PlayerCall call, Func<string, HttpCall> build)
         {
             var generation = call.ExpectGeneration ?? identity.Generation;
             if (identity.Generation != generation) throw new KrtuworksException("context_changed", "The player changed while the call ran; it was dropped.") { AuthLayer = true };
             var owner = call.Owner ?? identity.Player?.Subject ?? throw new KrtuworksException("signed_out", "No player is signed in.");
-            var answer = await Attempt(path, call, false, owner);
+            var answer = await Attempt(call, build, false, owner);
             await ReportAccountEndAsync(answer, owner);
             if (answer.Status == 401 && Refreshable.Contains(Wire.ErrorOf(answer).Code))
             {
-                answer = await Attempt(path, call, true, owner);
+                answer = await Attempt(call, build, true, owner);
                 await ReportAccountEndAsync(answer, owner);
             }
             if (identity.Generation != generation) throw new KrtuworksException("context_changed", "The player changed while the call ran; it was dropped.");
@@ -112,7 +118,7 @@ namespace Krtuworks.Internal
             }
         }
 
-        async Task<Answer> Attempt(string path, PlayerCall call, bool forceRefresh, string owner)
+        async Task<Answer> Attempt(PlayerCall call, Func<string, HttpCall> build, bool forceRefresh, string owner)
         {
             (string Token, string Subject) credentials;
             try
@@ -127,8 +133,15 @@ namespace Krtuworks.Internal
             }
             if (credentials.Subject != owner || (call.ExpectGeneration != null && identity.Generation != call.ExpectGeneration))
                 throw new KrtuworksException("context_changed", "The player changed while the call ran; it was dropped.") { AuthLayer = true };
+            var request = build(credentials.Token);
+            return await Wire.Send(http, clock, request);
+        }
+
+        /// <summary>A call to the server's `/v1`: the player's token and the build, then the call's own headers and body.</summary>
+        HttpCall DevRequest(string path, PlayerCall call, string token)
+        {
             var request = new HttpCall { Method = call.Method, Url = Url(path, call.Query), Body = call.Body };
-            request.Headers["authorization"] = $"Bearer {credentials.Token}";
+            request.Headers["authorization"] = $"Bearer {token}";
             request.Headers["x-krtu-build"] = opts.Build;
             foreach (var h in call.Headers ?? new Dictionary<string, string>()) request.Headers[h.Key] = h.Value;
             if (call.Json != null)
@@ -136,7 +149,7 @@ namespace Krtuworks.Internal
                 request.Headers["content-type"] = "application/json";
                 request.Body = Encoding.UTF8.GetBytes(call.Json.ToString(Newtonsoft.Json.Formatting.None));
             }
-            return await Wire.Send(http, clock, request);
+            return request;
         }
     }
 }

@@ -17,8 +17,10 @@ namespace Krtuworks.Steamworks
     /// SteamManager does both); its Steam stats are loaded before achievements are read.
     /// <code>await KrtuworksUnity.InitializeAsync(new KrtuworksUnityOptions { PlatformServices = new SteamworksPlatformServices() });</code>
     /// </summary>
-    public sealed class SteamworksPlatformServices : IPlatformServices, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel, IPlatformPurchases
+    public sealed class SteamworksPlatformServices : IPlatformServices, IPlatformNamed, IPlatformStats, IPlatformCloud, IPlatformLeaderboards, IPlatformPresence, IPlatformOwnership, IPlatformTicketCancel, IPlatformLicenceTickets, IPlatformPurchases
     {
+        public string PlatformName => "STEAM";
+
         readonly SteamAchievementSync sync = new SteamAchievementSync(new SteamworksBackend());
         readonly Callback<GetTicketForWebApiResponse_t> ticketAnswers;
         readonly Callback<MicroTxnAuthorizationResponse_t> purchaseAnswers;
@@ -35,6 +37,8 @@ namespace Krtuworks.Steamworks
         public Task<bool?> WaitAuthorizationAsync(string orderId, int waitMs, System.Threading.CancellationToken stop) => sync.WaitAuthorizationAsync(orderId, waitMs, stop);
 
         public Task<string?> GetWebApiTicketAsync() => sync.GetWebApiTicketAsync();
+
+        public Task<string?> GetLicenceTicketAsync() => sync.GetLicenceTicketAsync();
 
         public Task<IReadOnlyList<string>> UnlockedAchievementsAsync() => sync.UnlockedAchievementsAsync();
 

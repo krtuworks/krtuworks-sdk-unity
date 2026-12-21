@@ -1,7 +1,7 @@
 {
   "name": "Krtuworks.Sdk.Tests",
   "rootNamespace": "Krtuworks.Tests",
-  "references": ["Krtuworks.Sdk", "UnityEngine.TestRunner", "UnityEditor.TestRunner"],
+  "references": ["Krtuworks.Sdk", "Krtuworks.Sdk.Editor", "Krtuworks.Sdk.Mobile", "Krtuworks.Sdk.Mobile.Editor", "UnityEngine.TestRunner", "UnityEditor.TestRunner"],
   "includePlatforms": ["Editor"],
   "excludePlatforms": [],
   "allowUnsafeCode": false,

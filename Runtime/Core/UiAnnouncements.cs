@@ -87,7 +87,7 @@ namespace Krtuworks
         {
             if (Controller == controller) return;
             Controller = controller;
-            Changed?.Invoke();
+            Listeners.Tell(Changed);
         }
     }
 
@@ -122,6 +122,33 @@ namespace Krtuworks
             if (width <= 0 || height <= 0) return 1f;
             var across = height > width ? DesignPortraitWidth : DesignWidth;
             return Math.Max(PhoneMinFactor, Math.Min(height / DesignHeight, width / across));
+        }
+    }
+
+    /// <summary>What the announcement window and section decide from their screen, apart from the engine's drawing.</summary>
+    public static class AnnouncementViewRules
+    {
+        /// <summary>What a screen shows, as text: two reads that are equal need no redraw (the check ticket changes with every read and is not drawn).</summary>
+        public static string Signature(IAnnouncementScreen screen)
+        {
+            var parts = new System.Collections.Generic.List<string>();
+            foreach (var item in screen.Items)
+            {
+                var button = screen.Button(item.Id);
+                parts.Add(string.Join("\u001f", new[]
+                {
+                    item.Id, item.Title, item.Body, item.Locale, item.Image?.Url ?? "", item.Button?.Label ?? "", item.Button?.Kind ?? "", item.Button?.Target ?? "",
+                    button == null ? "-" : $"{button.Label}|{button.Kind}|{button.Target}", screen.Uncertain(item.Id) ? "uncertain" : "sure", (item as InboxAnnouncement)?.Read == true ? "read" : "unread",
+                }));
+            }
+            return string.Join("\u001e", parts);
+        }
+
+        /// <summary>The page on show once the pages changed: the same page while it is still there, else the one now in its place (never the first for all). `at` is where the page was.</summary>
+        public static string Settle(System.Collections.Generic.IReadOnlyList<AnnouncementItem> items, string current, int at)
+        {
+            foreach (var item in items) if (item.Id == current) return current;
+            return items[Math.Min(items.Count - 1, Math.Max(0, at))].Id;
         }
     }
 }

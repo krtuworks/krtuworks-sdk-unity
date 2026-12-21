@@ -73,6 +73,10 @@ namespace Krtuworks
         public string Message = "";
         /// <summary>Whether trying again can help (the screen then offers it).</summary>
         public bool Retry;
+        /// <summary>Whether "Sign in with Krtuworks ID" is offered (the server would not open this device's guest).</summary>
+        public bool SignIn;
+        /// <summary>Whether "Start again as a new guest" is offered (the server would not open this device's guest).</summary>
+        public bool StartOver;
 
         /// <summary>The sentence an error screen shows for <paramref name="err"/>, and whether trying again can help.</summary>
         public static ErrorScreen From(Exception err, UiTexts texts, string locale)
@@ -93,6 +97,10 @@ namespace Krtuworks
                 }
                 case "account_deletion_pending":
                     return new ErrorScreen { Message = texts.Get("error.deletionPending"), Retry = false };
+                case "account_deleted":
+                    return new ErrorScreen { Message = texts.Get("error.deleted"), Retry = false };
+                case "device_key_refused":
+                    return new ErrorScreen { Message = texts.Get("error.keyRefused"), Retry = true };
                 case "guest_limit":
                 case "guest_capacity":
                     return new ErrorScreen { Message = texts.Get("error.busy"), Retry = true };
@@ -141,7 +149,7 @@ namespace Krtuworks
         public string Text = "";
     }
 
-    public enum UiAnswerKind { Birth, Accept, SignIn, Offline, Keep, Retry, Continue, Reopen, Cancel, NewCode, Send, Closed }
+    public enum UiAnswerKind { Birth, Accept, SignIn, Offline, Keep, Retry, Continue, Reopen, Cancel, NewCode, Send, Closed, StartOver }
 
     public sealed class UiAnswer
     {
@@ -171,6 +179,7 @@ namespace Krtuworks
         public static UiAnswer Send(string text) => new UiAnswer(UiAnswerKind.Send, text: text);
         public static readonly UiAnswer Accept = new UiAnswer(UiAnswerKind.Accept);
         public static readonly UiAnswer SignIn = new UiAnswer(UiAnswerKind.SignIn);
+        public static readonly UiAnswer StartOver = new UiAnswer(UiAnswerKind.StartOver);
         public static readonly UiAnswer Offline = new UiAnswer(UiAnswerKind.Offline);
         public static readonly UiAnswer Retry = new UiAnswer(UiAnswerKind.Retry);
         public static readonly UiAnswer Continue = new UiAnswer(UiAnswerKind.Continue);

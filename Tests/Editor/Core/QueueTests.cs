@@ -357,8 +357,8 @@ namespace Krtuworks.Tests
             var rig = await Build(server, signIn: false);
             await rig.Progress.ReportScoreAsync("latest", 42, null, false);
             await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
-            await rig.Progress.MoveAsync(EventQueue.Anon, rig.Owner);
-            Assert.That(await rig.Progress.WaitingAsync(EventQueue.Anon), Is.Zero);
+            await rig.Progress.MoveAsync(PlayerData.Anonymous, rig.Owner);
+            Assert.That(await rig.Progress.WaitingAsync(PlayerData.Anonymous), Is.Zero);
             Assert.That(await rig.Progress.WaitingAsync(rig.Owner), Is.EqualTo(1));
         }
 
@@ -371,8 +371,8 @@ namespace Krtuworks.Tests
             await rig.Progress.UnlockAsync("tutorial");
             Assert.That((await rig.Progress.FlushAsync()).StoppedBy, Is.EqualTo("signed_out"));
             await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
-            await rig.Progress.MoveAsync(EventQueue.Anon, rig.Owner);
-            Assert.That(await rig.Progress.WaitingAsync(EventQueue.Anon), Is.Zero);
+            await rig.Progress.MoveAsync(PlayerData.Anonymous, rig.Owner);
+            Assert.That(await rig.Progress.WaitingAsync(PlayerData.Anonymous), Is.Zero);
             Assert.That(await rig.Progress.WaitingAsync(rig.Owner), Is.EqualTo(2));
         }
 
@@ -470,8 +470,8 @@ namespace Krtuworks.Tests
             rig.Events.Add("screen_view", new JObject { ["screen"] = "age" }, null, null, null);
             await rig.Identity.SignInAsGuestAsync("2000-01-01", "TERMS:v1 PRIVACY:v2", false);
             rig.Events.Add("screen_view", new JObject { ["screen"] = "menu" }, null, null, null);
-            await rig.Events.MoveAsync(EventQueue.Anon, rig.Owner);
-            Assert.That(await rig.Events.SizeAsync(EventQueue.Anon), Is.Zero);
+            await rig.Events.MoveAsync(PlayerData.Anonymous, rig.Owner);
+            Assert.That(await rig.Events.SizeAsync(PlayerData.Anonymous), Is.Zero);
             Assert.That(await rig.Events.SizeAsync(rig.Owner), Is.EqualTo(2));
         }
 
@@ -496,5 +496,135 @@ namespace Krtuworks.Tests
             Assert.That(batches.Count, Is.GreaterThan(1), "split");
             Assert.That(batches.Select(b => b.Json!["batchId"]!.ToString()).Distinct().Count(), Is.EqualTo(batches.Count), "every batch has its own id");
         }
+
+        static void PoisonedEvents(FakeServer server, List<string> sent, Func<bool> down)
+        {
+            server.On("POST", "/v1/events", call =>
+            {
+                var events = ((JArray)call.Json!["events"]!).Cast<JObject>().ToList();
+                if (down() || events.Any(e => (string?)e["data"]?["name"] == "poison")) return new Reply { Status = 500, Json = new JObject { ["error"] = new JObject { ["code"] = "internal_error", ["message"] = "x" } } };
+                lock (sent) sent.AddRange(events.Select(e => (string?)e["data"]?["name"] ?? (string?)e["data"]?["fingerprint"] ?? ""));
+                return FakeServer.Ok(new JObject
+                {
+                    ["batchId"] = call.Json["batchId"], ["accepted"] = new JArray(events.Select(e => e["id"])),
+                    ["duplicate"] = new JArray(), ["rejected"] = new JArray(), ["retry"] = new JArray(), ["telemetry"] = true,
+                });
+            });
+        }
+
+        static async Task FlushRounds(Rig rig, int rounds)
+        {
+            for (var i = 0; i < rounds && await rig.Events.SizeAsync(rig.Owner) > 0; i++)
+            {
+                rig.Events.ResetBackoff();
+                await rig.Events.FlushAsync(true);
+            }
+        }
+
+        [Test]
+        public async Task OneEventTheServerAlwaysRefusesWith500DoesNotBlockTheOnesBehindIt_AndIsGivenUpAfterTheServerAnsweredOthers()
+        {
+            var server = new FakeServer();
+            var rig = await Build(server);
+            var sent = new List<string>();
+            PoisonedEvents(server, sent, () => false);
+            for (var i = 0; i < 40; i++) rig.Events.Add("button", new JObject { ["name"] = i == 17 ? "poison" : $"b{i}" }, null, null, null);
+            await FlushRounds(rig, 30);
+            Assert.That(sent.Count(n => n.StartsWith("b")), Is.EqualTo(39), "every other event arrived, behind the one that is refused");
+            Assert.That(await rig.Events.SizeAsync(rig.Owner), Is.EqualTo(1), "the refused event alone waits: nothing proves yet that the server is up");
+            rig.Events.Add("button", new JObject { ["name"] = "bLater" }, null, null, null);
+            await FlushRounds(rig, 80);
+            Assert.That(await rig.Events.SizeAsync(rig.Owner), Is.EqualTo(0));
+            Assert.That(sent, Does.Contain("bLater"));
+            Assert.That(sent, Does.Not.Contain("poison"));
+            Assert.That(sent, Does.Contain("sdk.events_dropped"), "the loss is said");
+        }
+
+        [Test]
+        public async Task AServerThatIsDownForALongTimeCostsNoEvent_ControlWhenItIsBackEverythingGoes()
+        {
+            var server = new FakeServer();
+            var rig = await Build(server);
+            var sent = new List<string>();
+            var down = true;
+            PoisonedEvents(server, sent, () => down);
+            for (var i = 0; i < 12; i++) rig.Events.Add("button", new JObject { ["name"] = $"b{i}" }, null, null, null);
+            for (var i = 0; i < 40; i++)
+            {
+                rig.Events.ResetBackoff();
+                await rig.Events.FlushAsync(true);
+            }
+            Assert.That(await rig.Events.SizeAsync(rig.Owner), Is.EqualTo(12), "nothing was given up while the server answered nothing but errors");
+            down = false;
+            await FlushRounds(rig, 80);
+            Assert.That(sent.Count(n => n.StartsWith("b")), Is.EqualTo(12));
+        }
+
+        [Test]
+        public void TextIsCutOnCharactersNeverBetweenTheHalvesOfAPair_ANulAndAHalfPairAreReplacedOrDropped()
+        {
+            const string face = "\uD83D\uDE00";
+            Assert.That(TextLimits.Clip("abcdef", 3), Is.EqualTo("abc"));
+            Assert.That(TextLimits.Clip("ab" + face, 3), Is.EqualTo("ab"));
+            Assert.That(TextLimits.Clip("ab" + face, 4), Is.EqualTo("ab" + face));
+            Assert.That(TextLimits.ClipTail("abcdef", 3), Is.EqualTo("def"));
+            Assert.That(TextLimits.ClipTail(face + "ab", 3), Is.EqualTo("ab"));
+            Assert.That(TextLimits.ClipTail(face + "ab", 4), Is.EqualTo(face + "ab"));
+            for (var n = 1; n <= 6; n++)
+            {
+                var clipped = TextLimits.Clip(string.Concat(Enumerable.Repeat(face + "x", 5)), n);
+                Assert.That(clipped, Is.EqualTo(TextLimits.WellFormed(clipped)));
+            }
+            Assert.That(TextLimits.WellFormed("a\uD83Dz"), Is.EqualTo("a\uFFFDz"));
+            Assert.That(TextLimits.WellFormed("a\uDE00z"), Is.EqualTo("a\uFFFDz"));
+            Assert.That(TextLimits.WellFormed("a\0b"), Is.EqualTo("ab"));
+            Assert.That(TextLimits.WellFormed($"a{face}b"), Is.EqualTo($"a{face}b"));
+        }
+        [Test]
+        public async Task AProgressOpTheServerRefusesWithAnErrorOfItsOwnGoesBehindTheOthersAndIsKeptAcrossARestart_NeverGivenUp_ControlTheOthersGoThrough()
+        {
+            var server = new FakeServer();
+            var rig = await Build(server);
+            await rig.Progress.LearnKindsAsync(new[] { ("a", "SUM"), ("poison", "SUM"), ("b", "SUM") });
+            var down = true;
+            var applied = new List<string>();
+            server.On("POST", "/v1/me/progress", call =>
+            {
+                var ops = ((JArray)call.Json!["ops"]!).Cast<JObject>().ToList();
+                if (down || ops.Any(o => (string?)o["key"] == "poison")) return new Reply { Status = 500, Json = new JObject { ["error"] = new JObject { ["code"] = "internal_error", ["message"] = "x" } } };
+                lock (applied) applied.AddRange(ops.Select(o => (string)o["key"]!));
+                return FakeServer.Ok(new JObject { ["results"] = new JArray(ops.Select(o => new JObject { ["opId"] = o["opId"], ["status"] = "applied", ["value"] = 1 })) });
+            });
+            foreach (var key in new[] { "a", "poison", "b" }) await rig.Progress.ReportAsync("add", key, 1);
+            for (var i = 0; i < 12; i++)
+            {
+                rig.Progress.ResetBackoff();
+                await rig.Progress.FlushAsync();
+            }
+            Assert.That(applied, Is.Empty);
+            Assert.That(rig.Progress.Refusals, Is.Empty);
+            Assert.That(await rig.Progress.WaitingAsync(rig.Owner), Is.EqualTo(3), "a server that is down: nothing lost, however often");
+            down = false;
+            for (var i = 0; i < 30; i++)
+            {
+                rig.Progress.ResetBackoff();
+                await rig.Progress.FlushAsync();
+            }
+            Assert.That(applied.OrderBy(k => k, StringComparer.Ordinal), Is.EqualTo(new[] { "a", "b" }), "the two that were not refused went");
+            Assert.That(rig.Progress.Refusals, Is.Empty, "the refused one is not given up");
+            Assert.That(await rig.Progress.WaitingAsync(rig.Owner), Is.EqualTo(1), "it stays");
+            // A restart: a new queue on the same store tries it again at once, and it stays when refused again.
+            var opts = Resolved.From(server.Options(rig.Store));
+            var clock = new Clock();
+            var api = new Api(opts, rig.Identity, server, clock);
+            var again = new ProgressQueue(opts, rig.Store, api, () => rig.Identity.Player?.Subject);
+            await again.LearnKindsAsync(new[] { ("poison", "SUM") });
+            var before = server.Count("POST", "/v1/me/progress");
+            await again.FlushAsync();
+            Assert.That(server.Count("POST", "/v1/me/progress"), Is.GreaterThan(before), "tried again after the restart");
+            Assert.That(await again.WaitingAsync(rig.Owner), Is.EqualTo(1));
+            Assert.That(again.Refusals, Is.Empty);
+        }
+
     }
 }

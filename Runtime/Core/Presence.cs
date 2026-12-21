@@ -52,7 +52,7 @@ namespace Krtuworks.Internal
     /// The state the game wants is remembered, so a visibility switch, a refreshed state list, a heartbeat (SESSION_MINUTES) and a level
     /// start (LEVEL) write it again. No timer of its own: the client's calls drive it.
     /// </summary>
-    internal sealed class PresenceKeeper
+    internal sealed class PresenceKeeper : PlayerData
     {
         const int MaxValueBytes = 256;
         const string DisplayKey = "steam_display";
@@ -98,6 +98,9 @@ namespace Krtuworks.Internal
         }
 
         string Key(string subject) => $"krtu:{opts.ClientId}:presence:{subject}";
+
+        /// <summary>The account is gone: the presence kept for it goes.</summary>
+        internal override Task DeleteAsync(string owner) => store.DeleteAsync(Key(owner));
 
         /// <summary>Whether the player shows their presence; null until this device knows (nothing was read or chosen).</summary>
         internal bool? Visible => cache?.Visible;

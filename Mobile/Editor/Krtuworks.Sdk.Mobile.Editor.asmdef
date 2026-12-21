@@ -1,0 +1,14 @@
+{
+  "name": "Krtuworks.Sdk.Mobile.Editor",
+  "rootNamespace": "Krtuworks.Mobile.EditorTools",
+  "references": ["Krtuworks.Sdk", "Krtuworks.Sdk.Mobile"],
+  "includePlatforms": ["Editor"],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

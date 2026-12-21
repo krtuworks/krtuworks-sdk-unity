@@ -1,0 +1,14 @@
+{
+  "name": "Krtuworks.Sdk.Mobile.Identity",
+  "rootNamespace": "Krtuworks.Mobile",
+  "references": ["Krtuworks.Sdk", "Krtuworks.Sdk.Mobile"],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": true,
+  "precompiledReferences": ["Newtonsoft.Json.dll"],
+  "autoReferenced": true,
+  "defineConstraints": ["KRTU_MOBILE_IDENTITY"],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

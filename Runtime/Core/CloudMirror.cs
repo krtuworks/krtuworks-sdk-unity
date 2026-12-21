@@ -97,6 +97,12 @@ namespace Krtuworks.Internal
 
         string AgreedKey(string owner, string account) => $"krtu:{clientId}:cloudAgreed:{owner}:{account}";
 
+        /// <summary>The account is gone: what the player agreed for each platform account goes.</summary>
+        internal async Task DeleteAsync(string owner)
+        {
+            await Erasing.EachAsync(store.KeysAsync($"krtu:{clientId}:cloudAgreed:{owner}:"), store.DeleteAsync);
+        }
+
         Task Queue(Func<Task> work)
         {
             lock (gate)
@@ -149,7 +155,24 @@ namespace Krtuworks.Internal
                         problem($"platform_{err.Code}", slot.Key);
                     }
                 }
-                await Json.Put(store, key, agreed);
+                agreed.TryGetValue(slot.Key, out var now);
+                await RecordAsync(key, slot.Key, now);
+            }
+        }
+
+        /// <summary>
+        /// Puts one slot's agreed hash (or, with null, takes it off) into the stored map under the map's own lock, in this process and in every process that shares the store:
+        /// another copy of the game that agreed another slot meanwhile keeps its entry. The sync itself works on the map it read at its start.
+        /// </summary>
+        async Task RecordAsync(string key, string slot, string? hash)
+        {
+            using (await Locks.Take($"{key}:lock", store))
+            {
+                var stored = await Json.Get<Dictionary<string, string>>(store, key) ?? new Dictionary<string, string>();
+                if (stored.TryGetValue(slot, out var had) ? had == hash : hash == null) return;
+                if (hash == null) stored.Remove(slot);
+                else stored[slot] = hash;
+                await Json.Put(store, key, stored);
             }
         }
 
@@ -248,9 +271,7 @@ namespace Krtuworks.Internal
                 if (!cloud.CloudEnabled()) return;
                 var onPlatform = await cloud.ReadFileAsync(FileName(slot));
                 var key = AgreedKey(owner, account);
-                var agreed = await Json.Get<Dictionary<string, string>>(store, key) ?? new Dictionary<string, string>();
-                if (onPlatform != null) agreed[slot] = Ids.Sha256Hex(onPlatform.Data);
-                await Json.Put(store, key, agreed);
+                if (onPlatform != null) await RecordAsync(key, slot, Ids.Sha256Hex(onPlatform.Data));
                 leftAlone.Remove(slot);
                 await SyncOnce(owner, account, sessionId, slot);
             });

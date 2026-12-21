@@ -35,10 +35,7 @@ namespace Krtuworks
         /// Refusals that can lift (a frozen app, a merge or a ban being settled, a module switched off for now): what is queued
         /// for the player waits on this device and is sent when they are gone.
         /// </summary>
-        internal static readonly HashSet<string> WaitingCodes = new HashSet<string>
-        {
-            "app_suspended", "account_merged", "account_merging", "sanctioned", "account_deletion_pending", "switched_off", "module_disabled",
-        };
+        internal static readonly HashSet<string> WaitingCodes = new HashSet<string>(ContractData.WaitingCodes);
 
         /// <summary>
         /// True when the refusal can lift (<see cref="WaitingCodes"/>; a refresh the server refused for a frozen app

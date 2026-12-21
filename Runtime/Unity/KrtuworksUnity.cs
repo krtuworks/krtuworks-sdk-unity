@@ -1,5 +1,7 @@
 #nullable enable
 using System;
+using Krtuworks.Internal;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -14,7 +16,7 @@ namespace Krtuworks.Unity
         public string? Environment;
         /// <summary>The build label sent with every call; by default <c>Application.version</c>.</summary>
         public string? Build;
-        /// <summary>The Steam adapter (Krtuworks.Sdk.Steamworks) or another platform's; the platform is then STEAM.</summary>
+        /// <summary>The platform module's services (the Steam adapter of Krtuworks.Sdk.Steamworks, or another platform's); the platform is the one the adapter names (<see cref="IPlatformNamed"/>; an adapter that does not name itself is Steam's).</summary>
         public IPlatformServices? PlatformServices;
         /// <summary>Opens a session and keeps it alive. Default true.</summary>
         public bool Sessions = true;
@@ -27,6 +29,18 @@ namespace Krtuworks.Unity
         /// Default true; <c>Client.ReportCrashAsync</c> works either way.
         /// </summary>
         public bool CaptureCrashes = true;
+        /// <summary>
+        /// The platform's store, ad networks and game identity: <c>KrtuworksMobileStore.Create()</c>, <c>KrtuworksMobileAds.Create()</c> and
+        /// <c>KrtuworksMobileIdentity.Create()</c> of the opt-in phone packages (KRTU_MOBILE_STORE, KRTU_MOBILE_ADS, KRTU_MOBILE_IDENTITY), or a studio's
+        /// own. Nothing where the platform has none: store purchases are then refused, ads are never shown and the session opens without a platform proof.
+        /// </summary>
+        public IMobileStoreBridge? StoreBridge;
+        /// <summary>One bridge per ad network; a placement is shown through the bridge of the network the server names on it.</summary>
+        public IReadOnlyList<IAdsBridge> AdsBridges = System.Array.Empty<IAdsBridge>();
+        public IPlatformIdentityBridge? IdentityBridge;
+        public IDeviceProofBridge? DeviceProofBridge;
+        /// <summary>With an identity bridge, a launch with nobody signed in tries the game identity's linked Krtuworks ID once, quietly. Default true.</summary>
+        public bool AutoPlatformSignIn = true;
     }
 
     /// <summary>
@@ -91,11 +105,14 @@ namespace Krtuworks.Unity
         static KrtuworksOptions OptionsFor(KrtuworksUnityOptions options, KrtuworksAppConfig config, string environment)
         {
             var root = Path.Combine(Application.persistentDataPath, "krtuworks");
+            // The folder exists before its backup flag is set: the flag of a path that is not there is not set.
+            Directory.CreateDirectory(root);
 #if UNITY_IOS && !UNITY_EDITOR
             // UnityEngine.iOS exists only in an iOS player build: anywhere else this line would not compile
             UnityEngine.iOS.Device.SetNoBackupFlag(root);
 #endif
             config.Environments.TryGetValue(environment, out var clients);
+            var secrets = SecretStores.For(root, config.AppId);
             return new KrtuworksOptions
             {
                 Config = config,
@@ -104,10 +121,16 @@ namespace Krtuworks.Unity
                 Build = options.Build ?? Application.version,
                 // A WebGL build is a web page: it signs players in through the app's web client.
                 ClientId = Web ? clients?.WebClientId : null,
-                Store = new FileStore(Path.Combine(root, "store"), offThread: !Web),
-                Secrets = SecretStores.For(root, config.AppId),
+                // The store is shared by the same copies of the game as the secrets are: the sections that change a stored record are held across them.
+                Store = new FileStore(Path.Combine(root, "store"), offThread: !Web, ProcessScope.Of(secrets)),
+                Secrets = secrets,
                 Http = new UnityHttpTransport(),
                 PlatformServices = options.PlatformServices,
+                StoreBridge = options.StoreBridge,
+                AdsBridges = options.AdsBridges,
+                IdentityBridge = options.IdentityBridge,
+                DeviceProofBridge = options.DeviceProofBridge,
+                AutoPlatformSignIn = options.AutoPlatformSignIn,
                 Device = DeviceDescription(),
                 Locale = Locale(),
                 Sessions = options.Sessions,
@@ -190,100 +213,39 @@ namespace Krtuworks.Unity
         /// <summary>
         /// Signs the player in with Krtuworks ID the way the platform does it: the system browser with a
         /// loopback return on desktops, the platform's authentication session on phones (iOS
-        /// ASWebAuthenticationSession; Android the browser and the app's scheme). A console has no browser and throws
-        /// <see cref="NotSupportedException"/>: it signs in with a code, through <see cref="KrtuworksClient.StartDeviceLinkAsync"/> or the
-        /// ready-made screens (<see cref="CreateUi"/>). A guest playing here is carried along.
+        /// ASWebAuthenticationSession; Android the browser and the app's scheme). A platform that signs in with a code (a console) or on the
+        /// page it runs in (a WebGL build) throws <see cref="NotSupportedException"/>: a console signs in with a code, through
+        /// <see cref="KrtuworksClient.StartDeviceLinkAsync"/> or the ready-made screens (<see cref="CreateUi"/>). A guest playing here is carried along.
         /// </summary>
         public static Task<Player> SignInAsync(CancellationToken cancel = default)
         {
             var client = Client ?? throw new InvalidOperationException("Call KrtuworksUnity.InitializeAsync first");
-            switch (Application.platform)
+            switch (SignInOf(client))
             {
-                case RuntimePlatform.IPhonePlayer:
-                case RuntimePlatform.Android:
+                case PlatformSignIn.App:
                     return client.SignInWithAppAsync(MobileSignIn.AuthenticateAsync, cancel);
-                case RuntimePlatform.WebGLPlayer:
+                case PlatformSignIn.Page:
                     throw new NotSupportedException("A WebGL build signs in with the JS SDK (@krtuworks/sdk) on its page; guests play here.");
-                case RuntimePlatform.PS4:
-                case RuntimePlatform.PS5:
-                case RuntimePlatform.XboxOne:
-                case RuntimePlatform.GameCoreXboxOne:
-                case RuntimePlatform.GameCoreXboxSeries:
-                case RuntimePlatform.Switch:
-                    throw new NotSupportedException("A console has no web browser: sign in with a code on another device through KrtuworksClient.StartDeviceLinkAsync, or use the ready-made screens (KrtuworksUnity.CreateUi).");
+                case PlatformSignIn.DeviceCode:
+                    throw new NotSupportedException("This platform has no web browser: sign in with a code on another device through KrtuworksClient.StartDeviceLinkAsync, or use the ready-made screens (KrtuworksUnity.CreateUi).");
                 default:
                     return client.SignInWithBrowserAsync(Application.OpenURL, cancel);
             }
         }
 
-        /// <summary>Consoles have no web browser: they sign in with a code on another device.</summary>
-        static bool IsConsole(RuntimePlatform platform)
-        {
-            switch (platform)
-            {
-                case RuntimePlatform.PS4:
-                case RuntimePlatform.PS5:
-                case RuntimePlatform.XboxOne:
-                case RuntimePlatform.GameCoreXboxOne:
-                case RuntimePlatform.GameCoreXboxSeries:
-                case RuntimePlatform.Switch:
-                    return true;
-                default:
-                    return false;
-            }
-        }
+        /// <summary>How the client's platform signs in; a platform nobody registered cannot sign in here.</summary>
+        static PlatformSignIn SignInOf(KrtuworksClient client) =>
+            Platforms.Find(client.Platform)?.SignIn ?? throw new NotSupportedException($"The platform {client.Platform} is not registered: add its descriptor with Platforms.Register.");
 
-        /// <summary>STEAM when a platform adapter is given, otherwise the platform the build runs on.</summary>
-        static string PlatformName(IPlatformServices? services)
-        {
-            if (services != null) return "STEAM";
-            switch (Application.platform)
-            {
-                case RuntimePlatform.WindowsPlayer:
-                case RuntimePlatform.WindowsEditor:
-                    return "WINDOWS";
-                case RuntimePlatform.OSXPlayer:
-                case RuntimePlatform.OSXEditor:
-                    return "MACOS";
-                case RuntimePlatform.LinuxPlayer:
-                case RuntimePlatform.LinuxEditor:
-                    return "LINUX";
-                case RuntimePlatform.IPhonePlayer:
-                    return "IOS";
-                case RuntimePlatform.Android:
-                    return "ANDROID";
-                case RuntimePlatform.WebGLPlayer:
-                    return "WEB";
-                case RuntimePlatform.PS4:
-                case RuntimePlatform.PS5:
-                    return "PLAYSTATION";
-                case RuntimePlatform.XboxOne:
-                case RuntimePlatform.GameCoreXboxOne:
-                case RuntimePlatform.GameCoreXboxSeries:
-                    return "XBOX";
-                case RuntimePlatform.Switch:
-                    return "NINTENDO";
-                default:
-                    return "WINDOWS";
-            }
-        }
+        /// <summary>The platform's name: the one the platform module's services name, otherwise the platform the build runs on.</summary>
+        static string PlatformName(IPlatformServices? services) => services != null ? Platforms.NameOf(services) : UnityPlatforms.NameOf(Application.platform);
 
-        static string? Clip(string? text, int max) => string.IsNullOrWhiteSpace(text) ? null : text!.Trim().Length <= max ? text.Trim() : text.Trim().Substring(0, max);
+        static string? Clip(string? text, int max) => string.IsNullOrWhiteSpace(text) ? null : TextLimits.Clip(text!.Trim(), max).Trim();
 
         static string OsName()
         {
-            switch (Application.platform)
-            {
-                case RuntimePlatform.IPhonePlayer: return "iOS";
-                case RuntimePlatform.Android: return "Android";
-                case RuntimePlatform.WebGLPlayer: return "Web";
-                case RuntimePlatform.PS4:
-                case RuntimePlatform.PS5: return "PlayStation";
-                case RuntimePlatform.XboxOne:
-                case RuntimePlatform.GameCoreXboxOne:
-                case RuntimePlatform.GameCoreXboxSeries: return "Xbox";
-                case RuntimePlatform.Switch: return "Nintendo Switch";
-            }
+            var named = UnityPlatforms.OsOf(Application.platform);
+            if (named != null) return named;
             switch (SystemInfo.operatingSystemFamily)
             {
                 case OperatingSystemFamily.Windows: return "Windows";

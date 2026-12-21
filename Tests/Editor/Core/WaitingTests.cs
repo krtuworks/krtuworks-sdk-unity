@@ -126,8 +126,7 @@ namespace Krtuworks.Tests
                 Assert.That(server.Count("POST", "/v1/events"), Is.EqualTo(1));
                 var accepted = new List<JObject>();
                 server.AcceptEvents(accepted);
-                krtu.Online();
-                var sent = await krtu.FlushAsync();
+                var sent = await krtu.OnlineAsync();
                 Assert.That(sent.Events.Sent, Is.EqualTo(1), "the same events arrive once the platform is added");
                 Assert.That((await krtu.WaitingAsync()).Events, Is.EqualTo(0));
                 await krtu.ShutdownAsync();
@@ -195,8 +194,7 @@ namespace Krtuworks.Tests
             Assert.That((await krtu.WaitingAsync()).Progress, Is.EqualTo(1));
             Assert.That((await krtu.FlushAsync()).Progress.StoppedBy, Is.EqualTo("waiting"));
             Assert.That(server.Count("POST", "/v1/me/progress"), Is.EqualTo(1));
-            krtu.Online();
-            await krtu.FlushAsync();
+            await krtu.OnlineAsync();
             Assert.That(server.Count("POST", "/v1/me/progress"), Is.EqualTo(2), "back online: tried at once");
             await krtu.ShutdownAsync();
         }
@@ -237,8 +235,7 @@ namespace Krtuworks.Tests
             Assert.That(first.Bugs.Dropped, Is.Empty, "the report is in and the screenshot is not refused for good");
             Assert.That(first.Bugs.StoppedBy, Is.EqualTo("app_transferring"));
             Assert.That((await krtu.WaitingAsync()).BugReports, Is.EqualTo(1));
-            krtu.Online();
-            var second = await krtu.FlushAsync();
+            var second = await krtu.OnlineAsync();
             Assert.That(second.Bugs.Sent, Is.EqualTo(1));
             Assert.That(server.Count("POST", "/v1/me/bug-reports"), Is.EqualTo(1), "the report is not sent twice");
             Assert.That(server.Count("PUT", "/v1/me/bug-reports/bug_aaaaaaaaaaaaaaaaaaaa/screenshot"), Is.EqualTo(2));
@@ -303,12 +300,48 @@ namespace Krtuworks.Tests
             Assert.That(changes, Is.Empty);
 
             server.On("POST", "/v1/me/progress", _ => Error(401, "account_deleted"));
-            krtu.Online();
-            await krtu.FlushAsync();
+            await krtu.OnlineAsync();
             await Until(async () => (await Keys(store, "events", "progress", "bugs")) == 0 && (await krtu.WaitingSavesAsync(Player)).Count == 0);
             Assert.That(krtu.Player, Is.Null);
             Assert.That(changes.Select(c => (c.Type, c.Reason, c.PreviousSubject)), Is.EqualTo(new[] { ("signed_out", (string?)"account_deleted", (string?)Player) }));
             await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task AGuestTheServerSaysIsDeletedLeavesNothingOnTheDevice_ControlAKeyRefusedForAnotherReasonLeavesAll()
+        {
+            foreach (var deleted in new[] { false, true })
+            {
+                var server = new FakeServer();
+                var store = new MemoryStore();
+                var krtu = await Start(server, store);
+                var changes = new List<IdentityChange>();
+                krtu.IdentityChanged += changes.Add;
+                krtu.Track("screen_view", new { screen = "a" });
+                await krtu.IncrementStatAsync("kills", 1);
+                var original = server.RouteFor("POST", "/oidc/token");
+                server.OnAsync("POST", "/oidc/token", async call =>
+                {
+                    if (call.Field("grant_type") == "refresh_token") return FakeServer.OAuthError("invalid_grant", "grant request is invalid");
+                    if (call.Field("grant_type") == Identity.DeviceKeyGrant) return FakeServer.OAuthError("invalid_grant", deleted ? "account_deleted" : "device_key_revoked");
+                    return await original(call);
+                });
+                foreach (var path in new[] { "/v1/me/progress", "/v1/events" }) server.On("POST", path, _ => Error(401, "token_expired"));
+                await krtu.FlushAsync();
+                if (deleted)
+                {
+                    await Until(async () => (await Keys(store, "events", "progress")) == 0 && await store.GetAsync("krtu:buried.test.native:deviceKey") == null);
+                    Assert.That(changes.Select(c => (c.Type, c.Reason, c.PreviousSubject)), Does.Contain(("signed_out", (string?)"account_deleted", (string?)Player)));
+                    var age = await Throws(() => krtu.SignInAsGuestAsync(), "birth_date_required");
+                    Assert.That(age.Code, Is.EqualTo("birth_date_required"), "the age screen comes again");
+                }
+                else
+                {
+                    Assert.That(await Keys(store, "events", "progress"), Is.GreaterThan(0), "the data of a guest the server did not call deleted stays");
+                    Assert.That(await store.GetAsync("krtu:buried.test.native:deviceKey"), Is.Not.Null);
+                }
+                await krtu.ShutdownAsync();
+            }
         }
 
         static async Task<int> Keys(MemoryStore store, params string[] kinds)

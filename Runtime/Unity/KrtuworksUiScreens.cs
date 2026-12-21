@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using Krtuworks.Internal;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -115,21 +116,21 @@ namespace Krtuworks.Unity
             });
         }
 
-        internal static DrawnScreen Draw(UiScreen screen, DrawContext c)
+        internal static DrawnScreen Draw(UiScreen screen, DrawContext c) =>
+            Views.TryGetValue(screen.Kind, out var view) ? view(screen, c) : throw new ArgumentException($"no drawing for {screen.Kind}", nameof(screen));
+
+        /// <summary>The view of every screen kind: a new <see cref="UiScreenKind"/> is its model, its view and one line here (a test lists the kinds and fails for one without).</summary>
+        internal static readonly Dictionary<UiScreenKind, Func<UiScreen, DrawContext, DrawnScreen>> Views = new Dictionary<UiScreenKind, Func<UiScreen, DrawContext, DrawnScreen>>
         {
-            switch (screen)
-            {
-                case AgeScreen age: return Age(age, c);
-                case TermsScreen terms: return Terms(terms, c);
-                case UnderageScreen _: return Underage(c);
-                case ConflictScreen conflict: return Conflict(conflict, c);
-                case ErrorScreen error: return Error(error, c);
-                case WaitingScreen waiting: return Waiting(waiting, c);
-                case DeviceScreen device: return Device(device, c);
-                case CrashScreen crash: return Crash(crash, c);
-                default: throw new ArgumentException($"no drawing for {screen.GetType().Name}", nameof(screen));
-            }
-        }
+            [UiScreenKind.Age] = (screen, c) => Age((AgeScreen)screen, c),
+            [UiScreenKind.Terms] = (screen, c) => Terms((TermsScreen)screen, c),
+            [UiScreenKind.Underage] = (_, c) => Underage(c),
+            [UiScreenKind.Conflict] = (screen, c) => Conflict((ConflictScreen)screen, c),
+            [UiScreenKind.Error] = (screen, c) => Error((ErrorScreen)screen, c),
+            [UiScreenKind.Waiting] = (screen, c) => Waiting((WaitingScreen)screen, c),
+            [UiScreenKind.Device] = (screen, c) => Device((DeviceScreen)screen, c),
+            [UiScreenKind.Crash] = (screen, c) => Crash((CrashScreen)screen, c),
+        };
 
         static Dictionary<string, (string Url, string Text)> LegalLinks(DrawContext c, string termsUrl, string privacyUrl) => new Dictionary<string, (string, string)>
         {
@@ -294,6 +295,8 @@ namespace Krtuworks.Unity
                 drawn.Card.Add(retry);
                 drawn.Focus = retry;
             }
+            if (screen.SignIn) drawn.Card.Add(MakeButton(c.Texts.Get("age.signIn"), () => c.Answer(UiAnswer.SignIn), ghost: true));
+            if (screen.StartOver) drawn.Card.Add(MakeButton(c.Texts.Get("error.startOver"), () => c.Answer(UiAnswer.StartOver), ghost: true));
             var keepPlaying = MakeButton(c.Texts.Get("error.continue"), () => c.Answer(UiAnswer.Continue), ghost: screen.Retry);
             drawn.Card.Add(keepPlaying);
             drawn.Focus ??= keepPlaying;
@@ -406,7 +409,7 @@ namespace Krtuworks.Unity
                 drawn.Ticker = drawn.Card.schedule.Execute(() =>
                 {
                     if (keyboard == null) return;
-                    Typed(keyboard.text.Length > CrashTextMax ? keyboard.text.Substring(0, CrashTextMax) : keyboard.text);
+                    Typed(TextLimits.Clip(keyboard.text, CrashTextMax));
                     label.text = typed.Length > 0 ? typed : c.Texts.Get("crash.type", ("button", c.Texts.Get("hint.selectButton")));
                     if (keyboard.status != TouchScreenKeyboard.Status.Visible) keyboard = null;
                 });

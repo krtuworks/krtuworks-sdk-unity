@@ -33,12 +33,7 @@ namespace Krtuworks.Internal
     internal sealed class RemoteConfig
     {
         /// <summary>The SDK modules the owner switches per app and environment.</summary>
-        internal static readonly string[] Modules =
-        {
-            "sessions", "progression", "combat", "economy", "items", "ui", "performance", "settings", "errors",
-            "bugReports", "crashReports", "achievements", "stats", "leaderboards", "presence", "cloudSave", "remoteConfig", "abTests", "customEvents",
-            "positions", "purchases", "announcements",
-        };
+        internal static readonly string[] Modules = ContractData.Modules;
 
         readonly Resolved opts;
         readonly Api api;
@@ -80,7 +75,7 @@ namespace Krtuworks.Internal
         }
 
         /// <summary>The modules only a game has: levels (progression) and deaths (combat).</summary>
-        static readonly string[] GameModules = { "progression", "combat", "positions" };
+        static readonly string[] GameModules = ContractData.GameModules;
 
         /// <summary>A module the owner switched off makes nothing; a switch never set is on. An app that is not a game has no game-only modules.</summary>
         internal bool ModuleOn(string module)

@@ -62,10 +62,11 @@ namespace Krtuworks.Unity
             var client = Client ?? throw new InvalidOperationException("Call KrtuworksUnity.InitializeAsync first");
             var o = options ?? new KrtuworksUnityUiOptions();
             var texts = new UiTexts(o.Texts);
-            var console = IsConsole(Application.platform);
+            var traits = Platforms.Find(client.Platform);
+            var console = traits?.Kind == PlatformKind.Console;
             // A console has no browser to open.
             Action<string>? open = console ? (Action<string>?)null : Application.OpenURL;
-            var mode = o.SignInMode ?? ModeFor(Application.platform);
+            var mode = o.SignInMode ?? ModeFor(traits);
             var locale = o.Locale ?? Locale() ?? "en";
             var host = new KrtuworksUiHost(texts, o.ControllerHints ?? console, open, o.StyleSheets, o.SortingOrder, console, o.Scale, o.Theme == KrtuworksUiTheme.Light, locale);
             var created = new KrtuworksUi(client, host, new KrtuworksUiOptions
@@ -88,18 +89,15 @@ namespace Krtuworks.Unity
             return created;
         }
 
-        static UiSignInMode ModeFor(RuntimePlatform platform)
+        /// <summary>How the screens sign a player in on a platform: the platform's own way; none for a platform nobody registered.</summary>
+        static UiSignInMode ModeFor(PlatformDescriptor? platform)
         {
-            if (IsConsole(platform)) return UiSignInMode.Device;
-            switch (platform)
+            switch (platform?.SignIn)
             {
-                case RuntimePlatform.IPhonePlayer:
-                case RuntimePlatform.Android:
-                    return UiSignInMode.App;
-                case RuntimePlatform.WebGLPlayer:
-                    return UiSignInMode.None;
-                default:
-                    return UiSignInMode.Browser;
+                case PlatformSignIn.DeviceCode: return UiSignInMode.Device;
+                case PlatformSignIn.App: return UiSignInMode.App;
+                case PlatformSignIn.Browser: return UiSignInMode.Browser;
+                default: return UiSignInMode.None;
             }
         }
     }

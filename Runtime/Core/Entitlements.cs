@@ -39,7 +39,7 @@ namespace Krtuworks.Internal
     /// with the platform in this launch (a session answer item with `checked`), then the platform client's own answer (Steam took the money
     /// and is authoritative when the server could not check), then the last answer the server gave, kept from an earlier launch or fetched.
     /// </summary>
-    internal sealed class EntitlementKeeper
+    internal sealed class EntitlementKeeper : PlayerData
     {
         readonly Resolved opts;
         readonly IPlatformOwnership? platform;
@@ -62,6 +62,9 @@ namespace Krtuworks.Internal
         }
 
         string Key(string who) => $"krtu:{opts.ClientId}:entitlements:{who}";
+
+        /// <summary>The account is gone: the list kept for it goes.</summary>
+        internal override Task DeleteAsync(string owner) => store.DeleteAsync(Key(owner));
 
         /// <summary>Reads the current player's kept list unless it is already held (a launch's confirmed answers stay).</summary>
         internal async Task EnsureLoadedAsync()

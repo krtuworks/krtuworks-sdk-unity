@@ -11,7 +11,7 @@ using NUnit.Framework;
 namespace Krtuworks.Tests
 {
     /// <summary>The economy: inventory and fills, and the Steam purchase flow with its recovery at the next launch.</summary>
-    public class EconomyTests
+    public partial class EconomyTests
     {
         const string Terms = "TERMS:v1 PRIVACY:v2";
         const string Big = "123456789012345678901234567890123456";
@@ -111,6 +111,9 @@ namespace Krtuworks.Tests
             }
 
             internal int LoseAuthorizationAnswers;
+            /// <summary>The next syncs answer 503, this many times.</summary>
+            internal int SyncFailures;
+            internal int SyncFailureStatus = 503;
 
             /// <summary>The start was handled but its answer never arrives, <see cref="LoseStartAnswers"/> times.</summary>
             Reply? Lost()
@@ -123,7 +126,8 @@ namespace Krtuworks.Tests
             Reply Act(FakeCall call)
             {
                 var parts = call.Path.Split('/');
-                var order = Orders.Values.First(o => (string?)o["id"] == parts[5]);
+                var order = Orders.Values.FirstOrDefault(o => (string?)o["id"] == parts[5]);
+                if (order == null) return new Reply { Status = 404, Json = new JObject { ["error"] = new JObject { ["code"] = "purchase_not_found", ["message"] = parts[5] } } };
                 switch (parts[6])
                 {
                     case "authorization":
@@ -132,6 +136,11 @@ namespace Krtuworks.Tests
                         if (LoseAuthorizationAnswers-- > 0) throw new KrtuworksException("network_error", "No answer: the connection dropped");
                         break;
                     case "sync":
+                        if (SyncFailures > 0)
+                        {
+                            SyncFailures--;
+                            return new Reply { Status = SyncFailureStatus, Json = new JObject { ["error"] = new JObject { ["code"] = "upstream_down", ["message"] = "Steam could not be reached" } } };
+                        }
                         if (PurchaseStatuses.InProgress((string)order["status"]!) && (SteamApproved || order["status"]!.ToString() == "PROCESSING")) order["status"] = SyncedTo;
                         else if (SyncedTo == "REFUNDED") order["status"] = "REFUNDED";
                         break;
@@ -163,13 +172,13 @@ namespace Krtuworks.Tests
             async Task Delay(TimeSpan wait, CancellationToken stop)
             {
                 var ms = (long)wait.TotalMilliseconds;
-                if (FastFillWaits && Economy.FillRetryWaitsMs.Contains((int)ms))
+                if (FastFillWaits && (EconomySlots.FillRetryWaitsMs.Contains((int)ms) || EconomyItems.TradeRetryWaitsMs.Contains((int)ms)))
                 {
                     if (OnFillWait != null) await OnFillWait();
                     await Task.Yield();
                     return;
                 }
-                if (ms != 2000 && !Economy.SearchWaitsMs.Contains((int)ms))
+                if (ms != 2000 && !EconomyRecovery.SearchWaitsMs.Contains((int)ms))
                 {
                     await Task.Delay(wait, stop);
                     return;
@@ -178,11 +187,12 @@ namespace Krtuworks.Tests
                 await Task.Yield();
             }
 
-            internal async Task<KrtuworksClient> Launch(string platform = "STEAM")
+            internal async Task<KrtuworksClient> Launch(string platform = "STEAM", string? locale = null)
             {
                 var krtu = await KrtuworksClient.InitializeAsync(Server.Options(Store, null, o =>
                 {
                     o.Platform = platform;
+                    o.Locale = locale;
                     o.Sessions = true;
                     o.PlatformServices = Steam;
                     o.Delay = Delay;
@@ -200,6 +210,76 @@ namespace Krtuworks.Tests
         }
 
         static Task<KrtuworksException> Refused(Func<Task> code) => AsyncAssert.ThrowsAsync<KrtuworksException>(code);
+
+        [Test]
+        public void ASeasonCarriesItsNameAndTheme_ControlAnAnswerWithoutThemReadsAsAnEmptyNameAndNoTheme()
+        {
+            var named = EconomyParse.InventoryOf(new JObject { ["season"] = new JObject { ["key"] = "s1", ["name"] = "Winter", ["theme"] = "snow", ["startsAt"] = "2026-12-01T00:00:00Z", ["endsAt"] = "2027-03-01T00:00:00Z", ["salesOpen"] = true } }, false);
+            Assert.That(named.Season!.Name, Is.EqualTo("Winter"));
+            Assert.That(named.Season.Theme, Is.EqualTo("snow"));
+            var old = EconomyParse.InventoryOf(new JObject { ["season"] = new JObject { ["key"] = "s1", ["startsAt"] = "a", ["endsAt"] = "b", ["salesOpen"] = true } }, false);
+            Assert.That(old.Season!.Name, Is.EqualTo(""));
+            Assert.That(old.Season.Theme, Is.Null);
+        }
+
+        [Test]
+        public void ACatalogLineNamesWhatItGivesInsteadAndAPurchaseNamesTheItemItReplaced_ControlLinesWithoutThem()
+        {
+            var catalog = EconomyParse.CatalogOf(new JObject
+            {
+                ["products"] = new JArray(new JObject
+                {
+                    ["key"] = "pass", ["name"] = "Pass",
+                    ["contents"] = new JArray(
+                        new JObject { ["item"] = "skin", ["name"] = "Skin", ["kind"] = "DURABLE", ["qty"] = 1, ["ifOwned"] = new JObject { ["currency"] = "token", ["amount"] = 50, ["name"] = "Tokens" } },
+                        new JObject { ["item"] = "hat", ["name"] = "Hat", ["kind"] = "DURABLE", ["qty"] = 1 }),
+                }),
+            });
+            Assert.That(catalog.Products[0].Contents[0].IfOwned!.Currency, Is.EqualTo("token"));
+            Assert.That(catalog.Products[0].Contents[0].IfOwned!.Amount, Is.EqualTo(50));
+            Assert.That(catalog.Products[0].Contents[0].IfOwned!.Name, Is.EqualTo("Tokens"));
+            Assert.That(catalog.Products[0].Contents[1].IfOwned, Is.Null);
+            var raw = new JObject
+            {
+                ["id"] = "ord_dddddddddddddddddddd", ["status"] = "SUCCEEDED",
+                ["granted"] = new JArray(new JObject { ["currency"] = "token", ["amount"] = 50, ["insteadOf"] = "skin" }, new JObject { ["currency"] = "token", ["amount"] = 100 }),
+            };
+            var bought = EconomyParse.PurchaseFrom(raw);
+            Assert.That(bought.Granted![0].InsteadOf, Is.EqualTo("skin"));
+            Assert.That(bought.Granted[1].InsteadOf, Is.Null);
+        }
+
+        [Test]
+        public async Task TheInventoryReadCarriesTheSdkLanguage_ControlNoneWithoutOne()
+        {
+            foreach (var locale in new string?[] { "tr", null })
+            {
+                var rig = new Rig();
+                var krtu = await rig.Launch("STEAM", locale);
+                await krtu.Economy.GetInventoryAsync();
+                var read = rig.Server.Calls.Last(c => c.Method == "GET" && c.Path == "/v1/me/economy");
+                if (locale == null) Assert.That(read.Query.ContainsKey("locale"), Is.False);
+                else Assert.That(read.Query["locale"], Is.EqualTo(locale));
+                await krtu.ShutdownAsync();
+            }
+        }
+
+        [Test]
+        public void TheInventoryAnswersTheSeasonOfEveryTrack_ControlAnAnswerWithoutTracksReadsAsMainAlone()
+        {
+            JObject Season(string key) => new JObject { ["key"] = key, ["startsAt"] = "2026-12-01T00:00:00Z", ["endsAt"] = "2027-03-01T00:00:00Z", ["salesOpen"] = true };
+            var raw = new JObject { ["season"] = Season("s1"), ["seasons"] = new JObject { ["main"] = Season("s1"), ["arena"] = Season("a1"), ["night"] = JValue.CreateNull() } };
+            var two = EconomyParse.InventoryOf(raw, false);
+            Assert.That(two.Season!.Key, Is.EqualTo("s1"));
+            Assert.That(two.Seasons["arena"]!.Key, Is.EqualTo("a1"));
+            Assert.That(two.Seasons["night"], Is.Null);
+            Assert.That(two.CurrentSeasons["main"], Is.EqualTo("s1"));
+            Assert.That(two.CurrentSeasons["arena"], Is.EqualTo("a1"));
+            Assert.That(two.CurrentSeasons["night"], Is.Null);
+            var one = EconomyParse.InventoryOf(new JObject { ["season"] = Season("s1") }, false);
+            Assert.That(one.CurrentSeasons.Keys, Is.EquivalentTo(new[] { "main" }));
+            Assert.That(one.Seasons["main"]!.SalesOpen, Is.True);
+        }
 
         [Test]
         public async Task APurchaseCompletes_TheOverlaysAnswerIsSentAndTheRecordGoes()
@@ -708,6 +788,7 @@ namespace Krtuworks.Tests
                 return FakeServer.Ok(inventory);
             });
             TaskCompletionSource<bool>? firstGate = null;
+            var firstReached = new TaskCompletionSource<bool>();
             Func<FakeCall, Task<Reply>> fill(int index) => async _ =>
             {
                 balance -= 10;
@@ -719,7 +800,11 @@ namespace Krtuworks.Tests
                 };
                 slots[index - 1] = answer["slot"]!.DeepClone();
                 var gate = index == 1 ? firstGate : null;
-                if (gate != null) await gate.Task;
+                if (gate != null)
+                {
+                    firstReached.TrySetResult(true);
+                    await gate.Task;
+                }
                 return FakeServer.Ok(answer);
             };
             rig.Server.OnAsync("POST", "/v1/me/economy/slots/1/fill", fill(1));
@@ -728,14 +813,14 @@ namespace Krtuworks.Tests
             await krtu.Economy.GetInventoryAsync();
             firstGate = new TaskCompletionSource<bool>();
             var first = krtu.Economy.FillSlotAsync(1, "sprint");
-            await Task.Delay(30);
+            await firstReached.Task;
             await krtu.Economy.FillSlotAsync(2, "dash");
             Assert.That((await krtu.Economy.GetKeptInventoryAsync())!.Wallets[0].Balance, Is.EqualTo("80"));
             var reads = rig.Server.Count("GET", "/v1/me/economy");
             firstGate.TrySetResult(true);
             await first;
-            await Task.Delay(100);
-            Assert.That(rig.Server.Count("GET", "/v1/me/economy"), Is.GreaterThanOrEqualTo(reads + 1));
+            for (var i = 0; i < 1000 && rig.Server.Count("GET", "/v1/me/economy") < reads + 1; i++) await Task.Delay(10);
+            Assert.That(rig.Server.Count("GET", "/v1/me/economy"), Is.GreaterThanOrEqualTo(reads + 1), "the older fill read the inventory again");
             var kept = await krtu.Economy.GetKeptInventoryAsync();
             Assert.That(kept!.Wallets[0].Balance, Is.EqualTo("80"));
             Assert.That(kept.Slots.Select(sl => sl.Item), Is.EqualTo(new[] { "sprint", "dash" }));
@@ -746,6 +831,47 @@ namespace Krtuworks.Tests
             await krtu.Economy.FillSlotAsync(1, "sprint");
             await krtu.Economy.FillSlotAsync(2, "dash");
             Assert.That(rig.Server.Count("GET", "/v1/me/economy"), Is.EqualTo(reads));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task TheInventoryListsEverySlotGroup_AFillOfAnotherGroupUsesItsPathAndItsVersion_ControlTheDefaultGroupKeepsItsPath()
+        {
+            var rig = new Rig();
+            rig.Server.On("GET", "/v1/me/economy", _ =>
+            {
+                var inventory = Rig.Inventory("100");
+                inventory["slotGroups"] = new JArray(
+                    new JObject { ["key"] = "default", ["name"] = "Default", ["capacity"] = 3, ["slots"] = new JArray(EmptySlot(1), EmptySlot(2, "3")) },
+                    new JObject { ["key"] = "emotes", ["name"] = "Emotes", ["capacity"] = 2, ["slots"] = new JArray(EmptySlot(1, "7"), EmptySlot(2)) });
+                return FakeServer.Ok(inventory);
+            });
+            Reply Answer(FakeCall call, string group)
+            {
+                var sent = call.Json!;
+                return FakeServer.Ok(new JObject
+                {
+                    ["slot"] = new JObject { ["index"] = 1, ["emptyVersion"] = sent["emptyVersion"]!.ToString(), ["state"] = "FILLED", ["fillable"] = false, ["item"] = sent["itemKey"]!.ToString(), ["instanceId"] = "0193a000-0000-7000-8000-000000000001" },
+                    ["group"] = group, ["wallet"] = new JObject { ["currency"] = "token", ["balance"] = "50" }, ["instanceId"] = "0193a000-0000-7000-8000-000000000001", ["replayed"] = false,
+                });
+            }
+            rig.Server.On("POST", "/v1/me/economy/slot-groups/emotes/slots/1/fill", call => Answer(call, "emotes"));
+            rig.Server.On("POST", "/v1/me/economy/slots/1/fill", call => Answer(call, "default"));
+            var krtu = await rig.Launch();
+            var inventory = await krtu.Economy.GetInventoryAsync();
+            Assert.That(inventory.Slots.Select(sl => sl.Group + "/" + sl.Index), Is.EqualTo(new[] { "default/1", "default/2" }));
+            Assert.That(inventory.SlotGroups.Select(g => g.Key + ":" + g.Capacity + ":" + g.Slots.Count), Is.EqualTo(new[] { "default:3:2", "emotes:2:2" }));
+            var emote = await krtu.Economy.FillSlotAsync(1, "wave", "emotes");
+            Assert.That(emote.Slot.Group, Is.EqualTo("emotes"));
+            var group = rig.Server.Calls.Last(c => c.Path == "/v1/me/economy/slot-groups/emotes/slots/1/fill").Json!;
+            Assert.That((string?)group["emptyVersion"], Is.EqualTo("7"), "the version of the emotes slot, not of the default slot 1");
+            Assert.That(group.Properties().Select(pr => pr.Name).OrderBy(n => n), Is.EqualTo(new[] { "emptyVersion", "itemKey", "requestId" }));
+            await krtu.Economy.FillSlotAsync(1, "sprint");
+            var plain = rig.Server.Calls.Last(c => c.Path == "/v1/me/economy/slots/1/fill").Json!;
+            Assert.That((string?)plain["emptyVersion"], Is.EqualTo("0"));
+            var kept = await krtu.Economy.GetKeptInventoryAsync();
+            Assert.That(kept!.SlotGroups.Single(g => g.Key == "emotes").Slots[0].State, Is.EqualTo("FILLED"));
+            Assert.That(kept.Slots[0].State, Is.EqualTo("FILLED"));
             await krtu.ShutdownAsync();
         }
 
@@ -786,6 +912,7 @@ namespace Krtuworks.Tests
             internal int Balance = 100;
             internal readonly JArray Slots = new JArray(EmptySlot(1), EmptySlot(2), EmptySlot(3), EmptySlot(4));
             internal TaskCompletionSource<bool>? FirstGate;
+            internal readonly TaskCompletionSource<bool> FirstReached = new TaskCompletionSource<bool>();
 
             internal FillServer(Rig rig)
             {
@@ -812,7 +939,11 @@ namespace Krtuworks.Tests
                 };
                 Slots[index - 1] = answer["slot"]!.DeepClone();
                 var gate = index == 1 ? FirstGate : null;
-                if (gate != null) await gate.Task;
+                if (gate != null)
+                {
+                    FirstReached.TrySetResult(true);
+                    await gate.Task;
+                }
                 return FakeServer.Ok(answer);
             };
         }
@@ -826,12 +957,14 @@ namespace Krtuworks.Tests
             await krtu.Economy.GetInventoryAsync();
             server.FirstGate = new TaskCompletionSource<bool>();
             var first = krtu.Economy.FillSlotAsync(1, "sprint");
-            await Task.Delay(30);
+            await server.FirstReached.Task;
             await krtu.Economy.FillSlotAsync(2, "dash");
             rig.Server.Offline.Add("/v1/me/economy");
+            var readsBefore = rig.Server.Calls.Count(c => c.Method == "GET" && c.Path == "/v1/me/economy");
             server.FirstGate.TrySetResult(true);
             await first;
-            await Task.Delay(100);
+            for (var i = 0; i < 1000 && rig.Server.Calls.Count(c => c.Method == "GET" && c.Path == "/v1/me/economy") <= readsBefore; i++) await Task.Delay(10);
+            Assert.That(rig.Server.Calls.Count(c => c.Method == "GET" && c.Path == "/v1/me/economy"), Is.GreaterThan(readsBefore), "the older fill tried the recovery read");
             // The recovery read failed: the copy still has the first fill's slot, and the balance is the newer answer's.
             var kept = await krtu.Economy.GetKeptInventoryAsync();
             Assert.That(kept!.Slots.Select(sl => sl.Item), Is.EqualTo(new string?[] { "sprint", "dash", null, null }));
@@ -1161,7 +1294,7 @@ namespace Krtuworks.Tests
             {
                 var readSeq = (await Flights()).Max();
                 // B's answer comes back while its next lock request has to wait; once it is let in, it is held again before its next one.
-                var holder = await Locks.Take(lockName);
+                var holder = await Locks.InProcess(lockName);
                 readGate.TrySetResult(true);
                 await Task.Delay(100);
                 while (queue.TryPump(100)) { }
@@ -1778,6 +1911,212 @@ namespace Krtuworks.Tests
                 await a.ShutdownAsync();
                 await b.ShutdownAsync();
             }
+        }
+
+        // ── Buying and using items ────────────────────────────────────────────
+
+        /// <summary>The server's side of the item writes: one commit per request id, whoever sends it and however often; the n-th answers can be lost after the commit.</summary>
+        sealed class ItemShop
+        {
+            internal string Balance = "100";
+            internal long Count;
+            internal int LoseBuyAnswers;
+            internal readonly Dictionary<string, JObject> Bought = new Dictionary<string, JObject>();
+            internal readonly Dictionary<string, JObject> Used = new Dictionary<string, JObject>();
+
+            internal ItemShop(Rig rig)
+            {
+                rig.Server.On("GET", "/v1/me/economy", _ =>
+                {
+                    var inventory = Rig.Inventory(Balance);
+                    inventory["stacks"] = Count > 0 ? new JArray(new JObject { ["item"] = "potion", ["count"] = Count }) : new JArray();
+                    return FakeServer.Ok(inventory);
+                });
+                rig.Server.On("POST", "/v1/me/economy/items/potion/buy", call =>
+                {
+                    var id = (string)call.Json!["requestId"]!;
+                    JObject answer;
+                    if (Bought.TryGetValue(id, out var earlier)) answer = new JObject(earlier) { ["replayed"] = true };
+                    else
+                    {
+                        var qty = (int?)call.Json["qty"] ?? 1;
+                        Count += qty;
+                        Balance = (decimal.Parse(Balance, System.Globalization.CultureInfo.InvariantCulture) - 10 * qty).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                        answer = new JObject { ["item"] = "potion", ["qty"] = qty, ["wallet"] = new JObject { ["currency"] = "coin", ["balance"] = Balance }, ["count"] = Count, ["replayed"] = false };
+                        Bought[id] = answer;
+                    }
+                    if (LoseBuyAnswers-- > 0) throw new KrtuworksException("network_error", "No answer: the connection dropped");
+                    return FakeServer.Ok(answer);
+                });
+                rig.Server.On("POST", "/v1/me/economy/items/potion/consume", call =>
+                {
+                    var id = (string)call.Json!["requestId"]!;
+                    if (Used.TryGetValue(id, out var earlier)) return FakeServer.Ok(new JObject(earlier) { ["replayed"] = true });
+                    Count -= (int)call.Json["qty"]!;
+                    var answer = new JObject { ["item"] = "potion", ["consumed"] = (int)call.Json["qty"]!, ["count"] = Count, ["replayed"] = false };
+                    Used[id] = answer;
+                    return FakeServer.Ok(answer);
+                });
+                rig.Server.On("POST", "/v1/me/economy/items/gem/buy", _ => new Reply { Status = 422, Json = new JObject { ["error"] = new JObject { ["code"] = "item_not_for_sale", ["message"] = "x" } } });
+            }
+        }
+
+        [Test]
+        public async Task BuyingAnItemSendsTheQuantityAndARequestIdOfItsOwn_AndAnswersTheWalletAndTheCount()
+        {
+            var rig = new Rig();
+            var shop = new ItemShop(rig);
+            var krtu = await rig.Launch();
+            var one = await krtu.Economy.BuyItemAsync("potion");
+            Assert.That(one.Item, Is.EqualTo("potion"));
+            Assert.That(one.Qty, Is.EqualTo(1));
+            Assert.That(one.Wallet!.Currency, Is.EqualTo("coin"));
+            Assert.That(one.Wallet.Balance, Is.EqualTo("90"));
+            Assert.That(one.Count, Is.EqualTo(1));
+            Assert.That(one.Replayed, Is.False);
+            var three = await krtu.Economy.BuyItemAsync("potion", 3);
+            Assert.That(three.Qty, Is.EqualTo(3));
+            Assert.That(three.Count, Is.EqualTo(4));
+            var posts = rig.Server.Calls.Where(c => c.Method == "POST" && c.Path == "/v1/me/economy/items/potion/buy").ToList();
+            Assert.That(posts[0].Json!.Properties().Select(p => p.Name), Is.EqualTo(new[] { "requestId" }), "no quantity is left out of the body");
+            Assert.That((int?)posts[1].Json!["qty"], Is.EqualTo(3));
+            Assert.That(Guid.TryParse((string?)posts[0].Json!["requestId"], out _), Is.True);
+            Assert.That((string?)posts[0].Json!["requestId"], Is.Not.EqualTo((string?)posts[1].Json!["requestId"]), "every call has a request id of its own");
+            Assert.That(shop.Bought.Count, Is.EqualTo(2));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ABuyWhoseAnswerWasLostIsSentAgainWithTheSameRequestId_AndChargedOnce()
+        {
+            var rig = new Rig { FastFillWaits = true };
+            var shop = new ItemShop(rig) { LoseBuyAnswers = 1 };
+            var krtu = await rig.Launch();
+            var result = await krtu.Economy.BuyItemAsync("potion", 2);
+            var posts = rig.Server.Calls.Where(c => c.Method == "POST" && c.Path == "/v1/me/economy/items/potion/buy").ToList();
+            Assert.That(posts.Count, Is.EqualTo(2));
+            Assert.That((string?)posts[0].Json!["requestId"], Is.EqualTo((string?)posts[1].Json!["requestId"]));
+            Assert.That(result.Replayed, Is.True);
+            Assert.That(result.Wallet!.Balance, Is.EqualTo("80"), "charged once for two potions");
+            Assert.That(result.Count, Is.EqualTo(2));
+            Assert.That(shop.Bought.Count, Is.EqualTo(1));
+            await krtu.ShutdownAsync();
+
+            // control: a call whose answer came is one send
+            var clean = new Rig();
+            new ItemShop(clean);
+            var other = await clean.Launch();
+            await other.Economy.BuyItemAsync("potion");
+            Assert.That(clean.Server.Calls.Count(c => c.Method == "POST" && c.Path == "/v1/me/economy/items/potion/buy"), Is.EqualTo(1));
+            await other.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ABuyThatNeverGetsAnAnswerEndsWithTheErrorAfterTheRepeats_AllWithOneRequestId()
+        {
+            var rig = new Rig { FastFillWaits = true };
+            new ItemShop(rig) { LoseBuyAnswers = 100 };
+            var krtu = await rig.Launch();
+            var err = await Refused(() => krtu.Economy.BuyItemAsync("potion"));
+            Assert.That(err.Code, Is.EqualTo("network_error"));
+            var ids = rig.Server.Calls.Where(c => c.Path == "/v1/me/economy/items/potion/buy").Select(c => (string?)c.Json!["requestId"]).ToList();
+            Assert.That(ids.Count, Is.EqualTo(1 + EconomyItems.TradeRetryWaitsMs.Length));
+            Assert.That(ids.Distinct().Count(), Is.EqualTo(1));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ARefusedBuyIsFinal_NoSecondSendAndTheServersCodeReachesTheGame()
+        {
+            var rig = new Rig { FastFillWaits = true };
+            new ItemShop(rig);
+            var krtu = await rig.Launch();
+            var err = await Refused(() => krtu.Economy.BuyItemAsync("gem"));
+            Assert.That(err.Code, Is.EqualTo("item_not_for_sale"));
+            Assert.That(rig.Server.Count("POST", "/v1/me/economy/items/gem/buy"), Is.EqualTo(1));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ConsumingSendsTheQuantityAndARequestId_AndAnswersTheCountLeft()
+        {
+            var rig = new Rig();
+            new ItemShop(rig);
+            var krtu = await rig.Launch();
+            await krtu.Economy.BuyItemAsync("potion", 5);
+            var used = await krtu.Economy.ConsumeAsync("potion", 2);
+            Assert.That(used.Item, Is.EqualTo("potion"));
+            Assert.That(used.Consumed, Is.EqualTo(2));
+            Assert.That(used.Count, Is.EqualTo(3));
+            Assert.That(used.Replayed, Is.False);
+            var post = rig.Server.Calls.Single(c => c.Path == "/v1/me/economy/items/potion/consume");
+            Assert.That(post.Json!.Properties().Select(p => p.Name).OrderBy(n => n), Is.EqualTo(new[] { "qty", "requestId" }));
+            Assert.That((int?)post.Json["qty"], Is.EqualTo(2));
+            Assert.That(Guid.TryParse((string?)post.Json["requestId"], out _), Is.True);
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task AQuantityBelowOneIsRefusedOnTheDeviceAndNothingIsSent_Control1IsSent()
+        {
+            var rig = new Rig();
+            new ItemShop(rig);
+            var krtu = await rig.Launch();
+            await AsyncAssert.ThrowsAsync<ArgumentOutOfRangeException>(() => krtu.Economy.BuyItemAsync("potion", 0));
+            await AsyncAssert.ThrowsAsync<ArgumentOutOfRangeException>(() => krtu.Economy.ConsumeAsync("potion", 0));
+            await AsyncAssert.ThrowsAsync<ArgumentOutOfRangeException>(() => krtu.Economy.ConsumeAsync("potion", -1));
+            Assert.That(rig.Server.Calls.Count(c => c.Path.StartsWith("/v1/me/economy/items/")), Is.EqualTo(0));
+            await krtu.Economy.ConsumeAsync("potion", 1);
+            Assert.That(rig.Server.Calls.Count(c => c.Path.StartsWith("/v1/me/economy/items/")), Is.EqualTo(1));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task TheInventoryParsesStacks_AndANegativeBalanceStaysTheTextTheServerSent()
+        {
+            var rig = new Rig();
+            var shop = new ItemShop(rig) { Balance = "-12.50", Count = 3 };
+            var krtu = await rig.Launch();
+            var inventory = await krtu.Economy.GetInventoryAsync();
+            Assert.That(inventory.Stacks.Count, Is.EqualTo(1));
+            Assert.That(inventory.Stacks[0].Item, Is.EqualTo("potion"));
+            Assert.That(inventory.Stacks[0].Count, Is.EqualTo(3));
+            Assert.That(inventory.Wallets[0].Balance, Is.EqualTo("-12.50"));
+            Assert.That((await krtu.Economy.GetKeptInventoryAsync())!.Wallets[0].Balance, Is.EqualTo("-12.50"));
+            shop.Balance = "-0.000000000000000001";
+            shop.Count = 0;
+            var small = await krtu.Economy.GetInventoryAsync();
+            Assert.That(small.Wallets[0].Balance, Is.EqualTo("-0.000000000000000001"));
+            Assert.That(small.Stacks, Is.Empty, "control: no count, no stack");
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task ABuyThatOverdrawsAnswersTheNegativeBalanceAsText()
+        {
+            var rig = new Rig();
+            new ItemShop(rig) { Balance = "5" };
+            var krtu = await rig.Launch();
+            Assert.That((await krtu.Economy.BuyItemAsync("potion")).Wallet!.Balance, Is.EqualTo("-5"));
+            await krtu.ShutdownAsync();
+        }
+
+        [Test]
+        public async Task AfterABuyTheKeptInventoryIsReadAgain_NoCopyKeptNoRead()
+        {
+            var rig = new Rig();
+            new ItemShop(rig);
+            var krtu = await rig.Launch();
+            var heard = new List<(string Balance, int Stacks)>();
+            krtu.Economy.Changed += inventory => heard.Add((inventory.Wallets[0].Balance, inventory.Stacks.Count));
+            await krtu.Economy.BuyItemAsync("potion");
+            Assert.That(rig.Server.Count("GET", "/v1/me/economy"), Is.EqualTo(0), "without a kept copy there is nothing to refresh");
+            await krtu.Economy.GetInventoryAsync();
+            Assert.That(rig.Server.Count("GET", "/v1/me/economy"), Is.EqualTo(1));
+            await krtu.Economy.BuyItemAsync("potion");
+            Assert.That(rig.Server.Count("GET", "/v1/me/economy"), Is.EqualTo(2));
+            Assert.That(heard.Last(), Is.EqualTo(("80", 1)));
+            await krtu.ShutdownAsync();
         }
 
         [Test]

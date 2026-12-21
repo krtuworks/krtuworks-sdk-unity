@@ -18,6 +18,8 @@ namespace Krtuworks.Internal
         [JsonProperty("thumbprint")] public string Thumbprint = "";
         [JsonProperty("known")] public bool Known;
         [JsonProperty("subject")] public string? Subject;
+        /// <summary>The attempts made with this key to open a guest (a request to the server with it): a refusal names the count it was told at, so a choice about it can tell a later attempt. Zero for a key stored before attempts were counted.</summary>
+        [JsonProperty("attempts")] public long Attempts;
 
         internal static DeviceKey Create()
         {
@@ -27,6 +29,9 @@ namespace Krtuworks.Internal
             key.Thumbprint = ThumbprintOf(key.X, key.Y);
             return key;
         }
+
+        /// <summary>ES256 over <paramref name="message"/>: SHA-256, ECDSA P-256, r||s (64 bytes).</summary>
+        internal byte[] Sign(byte[] message) => P256.Sign(Ids.FromBase64Url(D), message);
 
         /// <summary>RFC 7638: the required members only, in lexicographic order, no whitespace.</summary>
         internal static string ThumbprintOf(string x, string y) => Ids.Base64Url(Ids.Sha256($"{{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"{x}\",\"y\":\"{y}\"}}"));
@@ -46,7 +51,7 @@ namespace Krtuworks.Internal
             };
             var claims = new JObject { ["nonce"] = nonce, ["client_id"] = clientId, ["purpose"] = purpose, ["key_thumbprint"] = Thumbprint, ["iat"] = iat };
             var input = $"{Ids.Base64Url(header.ToString(Formatting.None))}.{Ids.Base64Url(claims.ToString(Formatting.None))}";
-            var signature = P256.Sign(Ids.FromBase64Url(D), Encoding.ASCII.GetBytes(input));
+            var signature = Sign(Encoding.ASCII.GetBytes(input));
             return $"{input}.{Ids.Base64Url(signature)}";
         }
     }

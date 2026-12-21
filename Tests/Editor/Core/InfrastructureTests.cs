@@ -83,5 +83,23 @@ namespace Krtuworks.Tests
             await third;
             Assert.That(wire.ServerOffsetMs, Is.EqualTo(2_000).Within(200));
         }
+
+        [Test]
+        public void ACallIsGivenTimeForItsSize_ASmallOneKeepsTheBaseTime()
+        {
+            Assert.That(HttpLimits.SecondsFor(0), Is.EqualTo(HttpLimits.BaseSeconds));
+            Assert.That(HttpLimits.SecondsFor(100), Is.EqualTo(HttpLimits.BaseSeconds + 1));
+            Assert.That(HttpLimits.SecondsFor(32L * 1024 * 1024), Is.InRange(8 * 60, 10 * 60));
+        }
+
+        [Test]
+        public void AnAnswersContentLengthIsTheSizeItIsGivenTimeFor_ControlNoneYetAndAValueThatIsNoNumberSayNothing()
+        {
+            Assert.That(HttpLimits.AnnouncedBytes("8388608"), Is.EqualTo(8388608));
+            Assert.That(HttpLimits.AnnouncedBytes(" 42 "), Is.EqualTo(42));
+            // Never more than the biggest answer there is: a wrong header does not hold the call for hours.
+            Assert.That(HttpLimits.AnnouncedBytes("999999999999"), Is.EqualTo(HttpLimits.LargestAnswerBytes));
+            foreach (var bad in new[] { null, "", " ", "abc", "-5", "12x", "99999999999999999999999" }) Assert.That(HttpLimits.AnnouncedBytes(bad), Is.EqualTo(0));
+        }
     }
 }

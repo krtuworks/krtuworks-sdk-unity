@@ -40,10 +40,30 @@ namespace Krtuworks
         Task<HttpAnswer> SendAsync(HttpCall call);
     }
 
+    /// <summary>How long a call may take: the base time and, for a big body or answer, the time a slow connection needs for the bytes.</summary>
+    public static class HttpLimits
+    {
+        /// <summary>The longest a call with little to move may take, from sending to the last byte of the answer.</summary>
+        public const int BaseSeconds = 30;
+
+        /// <summary>The slowest connection a big body or answer is still given time for (64 KiB per second): a save of 30 MB gets about 8 minutes.</summary>
+        const double SlowestBytesPerSecond = 64 * 1024;
+
+        /// <summary>The biggest answer the server gives (a player's file).</summary>
+        public const long LargestAnswerBytes = 32L * 1024 * 1024;
+
+        /// <summary>How big an answer its `content-length` announces (at most the biggest there is); 0 when there is none yet, or it is not a whole number.</summary>
+        public static long AnnouncedBytes(string? contentLength) =>
+            long.TryParse(contentLength, System.Globalization.NumberStyles.AllowLeadingWhite | System.Globalization.NumberStyles.AllowTrailingWhite, System.Globalization.CultureInfo.InvariantCulture, out var bytes) ? Math.Min(bytes, LargestAnswerBytes) : 0;
+
+        /// <summary>The time a call moving <paramref name="bytes"/> bytes is given, in seconds.</summary>
+        public static int SecondsFor(long bytes) => BaseSeconds + (int)Math.Ceiling(Math.Max(0, bytes) / SlowestBytesPerSecond);
+    }
+
     /// <summary>HttpClient, for desktop builds and tools.</summary>
     public sealed class HttpClientTransport : IHttpTransport
     {
-        static readonly HttpClient Client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        static readonly HttpClient Client = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
 
         public async Task<HttpAnswer> SendAsync(HttpCall call)
         {
@@ -59,10 +79,13 @@ namespace Krtuworks
                 }
                 else request.Headers.TryAddWithoutValidation(h.Key, h.Value);
             }
+            // The call's time grows with its body, and with the size of the answer once that is known.
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(HttpLimits.SecondsFor(call.Body?.Length ?? 0)));
+            var endsAt = DateTime.UtcNow.AddSeconds(HttpLimits.SecondsFor(call.Body?.Length ?? 0));
             HttpResponseMessage response;
             try
             {
-                response = await Client.SendAsync(request);
+                response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, limit.Token);
             }
             catch (Exception e) when (e is HttpRequestException || e is TaskCanceledException)
             {
@@ -70,7 +93,23 @@ namespace Krtuworks
             }
             using (response)
             {
-                var answer = new HttpAnswer { Status = (int)response.StatusCode, Body = await response.Content.ReadAsByteArrayAsync() };
+                if (response.Content.Headers.ContentLength is long announced)
+                {
+                    var wanted = DateTime.UtcNow.AddSeconds(HttpLimits.SecondsFor(announced));
+                    if (wanted > endsAt) limit.CancelAfter(wanted - DateTime.UtcNow);
+                }
+                byte[] body;
+                try
+                {
+                    using var received = new System.IO.MemoryStream();
+                    using (var stream = await response.Content.ReadAsStreamAsync()) await stream.CopyToAsync(received, 81920, limit.Token);
+                    body = received.ToArray();
+                }
+                catch (Exception e) when (e is HttpRequestException || e is TaskCanceledException || e is System.IO.IOException)
+                {
+                    throw new KrtuworksException("network_error", $"The answer from {new Uri(call.Url).Host} was cut: {e.Message}");
+                }
+                var answer = new HttpAnswer { Status = (int)response.StatusCode, Body = body };
                 foreach (var h in response.Headers.Concat(response.Content.Headers)) answer.Headers[h.Key] = string.Join(", ", h.Value);
                 return answer;
             }
@@ -96,8 +135,10 @@ namespace Krtuworks
     }
 
     /// <summary>Kept in this process only (tests, tools).</summary>
-    public sealed class MemoryStore : ISecretStore
+    public sealed class MemoryStore : ISecretStore, IProcessScoped
     {
+        public ProcessScope ProcessScope => ProcessScope.Single;
+
         readonly Dictionary<string, string> data = new Dictionary<string, string>();
 
         public Task<string?> GetAsync(string key)
@@ -136,7 +177,13 @@ namespace Krtuworks.Internal
 
         internal static string Write(object value) => JsonConvert.SerializeObject(value, Formatting.None, Settings);
 
-        internal static T? Read<T>(string? text) where T : class => text == null ? null : JsonConvert.DeserializeObject<T>(text, Settings);
+        /// <summary>A stored value that cannot be read (damaged or of another shape) is no value: the record is as good as missing, so one bad record never breaks the feature that reads it.</summary>
+        internal static T? Read<T>(string? text) where T : class
+        {
+            if (text == null) return null;
+            try { return JsonConvert.DeserializeObject<T>(text, Settings); }
+            catch (JsonException) { return null; }
+        }
 
         internal static async Task<T?> Get<T>(IKrtuStore store, string key) where T : class => Read<T>(await store.GetAsync(key));
 
@@ -157,7 +204,10 @@ namespace Krtuworks.Internal
         }
     }
 
-    /// <summary>One-at-a-time sections by name, in this process.</summary>
+    /// <summary>
+    /// One-at-a-time sections by name. A step that reads a stored record and writes it back takes its section with <see cref="Take(string, IKrtuStore)"/>: held in this
+    /// process and in every process that shares the store. <see cref="InProcess"/> alone is for what only this process can reach (it is the first half of the other).
+    /// </summary>
     internal static class Locks
     {
         static readonly Dictionary<string, SemaphoreSlim> Gates = new Dictionary<string, SemaphoreSlim>();
@@ -169,7 +219,7 @@ namespace Krtuworks.Internal
             public void Dispose() => gate.Release();
         }
 
-        internal static async Task<IDisposable> Take(string name)
+        internal static async Task<IDisposable> InProcess(string name)
         {
             SemaphoreSlim gate;
             lock (Gates)
@@ -178,6 +228,44 @@ namespace Krtuworks.Internal
             }
             await gate.WaitAsync();
             return new Releaser(gate);
+        }
+
+        sealed class Both : IDisposable
+        {
+            readonly IDisposable inProcess;
+            readonly IDisposable shared;
+            public Both(IDisposable inProcess, IDisposable shared)
+            {
+                this.inProcess = inProcess;
+                this.shared = shared;
+            }
+
+            public void Dispose()
+            {
+                try { shared.Dispose(); }
+                finally { inProcess.Dispose(); }
+            }
+        }
+
+        /// <summary>The section `name` in this process and in every process that shares <paramref name="store"/> (the scope the store names, see <see cref="IProcessScoped"/>).</summary>
+        internal static Task<IDisposable> Take(string name, IKrtuStore store) => Take(name, ProcessScope.Of(store));
+
+        /// <summary>
+        /// The section `name` in this process first, then in every process that shares the store (its <see cref="ProcessScope"/>); always in that order, and
+        /// both are let go on every way out. A scope that cannot be taken in time fails the step: it never goes on without the lock.
+        /// </summary>
+        internal static async Task<IDisposable> Take(string name, ProcessScope scope)
+        {
+            var inProcess = await InProcess(name);
+            try
+            {
+                return new Both(inProcess, await scope.TakeAsync(name));
+            }
+            catch (Exception)
+            {
+                inProcess.Dispose();
+                throw;
+            }
         }
     }
 
